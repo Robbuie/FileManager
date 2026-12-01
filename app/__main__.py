@@ -46,6 +46,7 @@ def main() -> int:
     from app.core.overlays import Overlays
     from app.core.pane import Pane
     from app.core.previews import Previews
+    from app.core.textedit import TextFiles
     from app.core.siblings import Siblings
     from app.core.sizes import FolderSizes
     from app.core.thumbnails import Thumbnails
@@ -141,7 +142,8 @@ def main() -> int:
 
     history_path = history.default_path(config.path)
     transfers = TransferQueue(history_path=history_path,
-                              past=history.load(history_path))
+                              past=history.load(history_path),
+                              lanes=lambda: config.get("transfers.parallel"))
     # Before the panes for the queue's reason and one of its own: there is one
     # system clipboard, so a file cut in one pane has to be greyed in the
     # other, and both panes paste from the same place.
@@ -201,7 +203,8 @@ def main() -> int:
                         accent_source=AccentSource(bridge, config),
                         health=ShareHealth(bridge, config),
                         git=GitMarks(bridge, config),
-                        folder_map=FolderMap(bridge, config))
+                        folder_map=FolderMap(bridge, config),
+                        texts=TextFiles(bridge, config))
     # 0.50.5: maximised by Windows, not by being made the size of the screen,
     # so that Restore has a smaller size to go back to.
     if queue_file and not folder and not config.get("transfers.ask_outside"):

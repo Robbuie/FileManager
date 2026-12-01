@@ -1595,6 +1595,58 @@ class Pane(QObject):
         self.index = self.tabs.index(current)
         self.tabsChanged.emit()
 
+    def tab_state(self, index: int) -> dict | None:
+        """0.64: what a tab is, apart from its rows -- for carrying it to the
+        other pane. Plain values: the other pane builds its own `Tab` from
+        them, with its own model, icons and checks."""
+        if not 0 <= index < len(self.tabs):
+            return None
+        tab = self.tabs[index]
+        return {"path": tab.path, "locked": tab.locked,
+                "history": list(tab.history), "position": tab.position}
+
+    def take_tab(self, index: int) -> dict | None:
+        """0.64: remove a tab that is going to the other pane, and say what it
+        was. None when it cannot go: the last tab here stays, because a pane
+        with no tab has nothing to show and nothing to drop into.
+
+        Unlike `close_tab` a locked tab may go. The lock keeps a tab on its
+        folder; dragging it somewhere is a person moving it on purpose, and
+        it keeps its lock on the other side.
+        """
+        state = self.tab_state(index)
+        if state is None or len(self.tabs) <= 1:
+            return None
+        self._abandon(self.tabs[index])
+        del self.tabs[index]
+        if index < self.index or self.index >= len(self.tabs):
+            self.index = max(0, self.index - 1)
+        self.tabsChanged.emit()
+        self.currentChanged.emit()
+        self._announce(self.current)
+        return state
+
+    def receive_tab(self, state: dict, at: int | None = None) -> bool:
+        """0.64: a tab arriving from the other pane, put at `at` (the end when
+        None) and brought to the front, with its history and lock."""
+        if len(self.tabs) >= MAX_TABS or not state or not state.get("path"):
+            return False
+        tab = Tab(state["path"], self.icons, self.overlays, self.sizes,
+                  locked=bool(state.get("locked")), file_icons=self.file_icons,
+                  clipboard=self.clipboard)
+        history = [paths.normalize(p) for p in state.get("history") or [] if p]
+        if history:
+            tab.history = history
+            tab.position = max(0, min(int(state.get("position", 0)), len(history) - 1))
+        self._apply_rules(tab)
+        where = len(self.tabs) if at is None or not 0 <= at <= len(self.tabs) else at
+        self.tabs.insert(where, tab)
+        self.index = where
+        self.tabsChanged.emit()
+        self.currentChanged.emit()
+        self.navigate(tab.path, record=False)
+        return True
+
     def select_tab(self, index: int) -> None:
         if not 0 <= index < len(self.tabs) or index == self.index:
             return

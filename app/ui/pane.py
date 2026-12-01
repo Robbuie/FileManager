@@ -65,6 +65,7 @@ from app.ui.rows import RowDelegate
 from app.ui.scrollmap import MapScrollBar
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -587,6 +588,15 @@ class PaneWidget(QFrame):
     #: 0.52: the cursor is on another row, or the tab in front changed. Quick
     #: view in the other pane follows it; nothing else needs to.
     cursorMoved = Signal()
+    #: 0.64: a tab dragged out of the strip. `tabDragging` while it is held
+    #: outside -- the index, the pointer on screen, and whether Ctrl makes it
+    #: a copy -- and -1 as the index when it comes back or lets go;
+    #: `tabDropped` when it is let go outside. The window decides what is
+    #: under the pointer: only it knows where the other pane is.
+    tabDragging = Signal(int, QPoint, bool)
+    tabDropped = Signal(int, QPoint, bool)
+    #: 0.64: the same from the tab's menu: the index, and whether it is a copy.
+    tabSendRequested = Signal(int, bool)
 
     def __init__(self, pane, volumes, metrics: dict[str, int],
                  favorites=None, parent: QWidget | None = None):
@@ -618,6 +628,11 @@ class PaneWidget(QFrame):
         self._tabs.setUsesScrollButtons(True)
         self._tabs.setMouseTracking(True)
         self._tab_hover = -1
+        #: 0.64: where a left press on a tab landed, and whether the drag
+        #: that followed has left the strip -- the tab is then on its way to
+        #: the other pane rather than along this strip.
+        self._tab_press: QPoint | None = None
+        self._tab_out = False
         self._tabs.currentChanged.connect(self._pane.select_tab)
         self._tabs.currentChanged.connect(lambda _i: self._show_close_buttons())
         self._tabs.tabCloseRequested.connect(self._pane.close_tab)
@@ -3515,6 +3530,13 @@ class PaneWidget(QFrame):
             tab = self._pane.tabs[index]
             menu.addAction("Duplicate tab\tCtrl+Shift+T",
                            lambda: self._pane.duplicate_tab(index))
+            move = menu.addAction("Move to the other pane",
+                                  lambda: self.tabSendRequested.emit(index, False))
+            move.setEnabled(len(self._pane.tabs) > 1)
+            move.setToolTip("Or drag the tab onto the other pane; hold Ctrl "
+                            "to leave a copy here.")
+            menu.addAction("Copy to the other pane",
+                           lambda: self.tabSendRequested.emit(index, True))
             menu.addSeparator()
             lock = menu.addAction("Locked", lambda: self._pane.toggle_lock(index))
             lock.setCheckable(True)
@@ -3627,6 +3649,8 @@ class PaneWidget(QFrame):
                 return True
             if self._on_filter_key(event):
                 return True
+        if watched is self._tabs and self._on_tab_drag(event):
+            return True
         if watched is self._tabs and event.type() in (QEvent.MouseMove,
                                                        QEvent.Leave):
             hover = (self._tabs.tabAt(event.position().toPoint())
@@ -3655,6 +3679,71 @@ class PaneWidget(QFrame):
                     self._open_row_in_tab(index.row(), background=True)
                     return True
         return super().eventFilter(watched, event)
+
+    def _on_tab_drag(self, event) -> bool:
+        """0.64: a tab dragged out of the strip goes to the other pane.
+
+        Qt's own drag along the strip is left to run -- it is what reorders
+        tabs, and it keeps the tab under the pointer's column however far the
+        pointer goes -- and this only watches for the pointer leaving the
+        strip. The tab is the current one by then, because a press on a tab
+        selects it, and Qt's reordering keeps the pane's order in step
+        (`tabMoved`), so the index at the release is the dragged tab's.
+        """
+        kind = event.type()
+        if kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
+            point = event.position().toPoint()
+            self._tab_press = point if self._tabs.tabAt(point) >= 0 else None
+            self._tab_out = False
+            return False
+        if self._tab_press is None:
+            return False
+        if kind == QEvent.MouseMove and event.buttons() & Qt.LeftButton:
+            point = event.position().toPoint()
+            outside = not self._tabs.rect().adjusted(0, -8, 0, 8).contains(point) \
+                and (point - self._tab_press).manhattanLength() \
+                >= QApplication.startDragDistance()
+            copy = bool(event.modifiers() & Qt.ControlModifier)
+            if outside:
+                self._tab_out = True
+                self.tabDragging.emit(self._tabs.currentIndex(),
+                                      event.globalPosition().toPoint(), copy)
+            elif self._tab_out:
+                self._tab_out = False
+                self.tabDragging.emit(-1, event.globalPosition().toPoint(), copy)
+            return False
+        if kind == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton:
+            was_out, self._tab_press, self._tab_out = self._tab_out, None, False
+            if was_out:
+                where = event.globalPosition().toPoint()
+                copy = bool(event.modifiers() & Qt.ControlModifier)
+                index = self._tabs.currentIndex()
+                self.tabDragging.emit(-1, where, copy)
+                # After this event, not during it: the strip has yet to see
+                # the release and finish its own drag, and taking the tab
+                # out from under that would leave it pressing a tab that is
+                # no longer there.
+                QTimer.singleShot(0, lambda: self.tabDropped.emit(index, where, copy))
+            return False
+        return False
+
+    def tab_drop_index(self, where: QPoint) -> int | None:
+        """0.64: where in this strip a tab let go at `where` on screen goes:
+        before the tab under it, at the end past the last one, or None --
+        the end too -- when it was let go over the listing instead."""
+        point = self._tabs.mapFromGlobal(where)
+        if not self._tabs.rect().adjusted(0, -8, 0, 8).contains(point):
+            return None
+        index = self._tabs.tabAt(QPoint(point.x(), self._tabs.height() // 2))
+        if index < 0:
+            return self._tabs.count()
+        middle = self._tabs.tabRect(index).center().x()
+        return index + 1 if point.x() > middle else index
+
+    def show_tab_drop(self, note: str) -> None:
+        """0.64: the sentence in front of the status line while a tab from the
+        other pane is held over this one; empty clears it."""
+        self._show_drop(-1, note)
 
     def _on_drag_event(self, viewport, event) -> bool:
         """A drag over one of the two views: say where it would land, refuse

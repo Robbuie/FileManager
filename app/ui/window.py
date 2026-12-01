@@ -31,6 +31,7 @@ from app.core import themeswitch, when
 from app.core.transfers import logix_counts, worth_notifying
 from app.core import places as core_places
 from app.core.favorites import UNGROUPED
+from app.core.pane import MAX_TABS
 from app.io import elevate, paths
 from app.io.protocol import THUMB_SIZES, JobKind, Op
 from app.theme import sheet
@@ -118,9 +119,18 @@ class MainWindow(QMainWindow):
                  favorites=None, capacity=None, commands=None, network=None,
                  parent: QWidget | None = None, *, backdrop: str = "solid",
                  frame: str | None = None, ejector=None, sync=None,
-                 accent_source=None, health=None, git=None, folder_map=None) -> None:
+                 accent_source=None, health=None, git=None, folder_map=None,
+                 texts=None) -> None:
         super().__init__(parent)
         self._config = config
+        #: 0.64: quick edit's reads and saves (`core/textedit.py`), or None for
+        #: a window built without io; the panel, built on first use, and the
+        #: index of the pane it is laid over.
+        self._texts = texts
+        self._edit = None
+        self._edit_over: int | None = None
+        #: A close asked for while a save was on its way: done once it lands.
+        self._edit_close_after_save = False
         #: 0.43: the folder map's walk, and its window while one is open.
         self._folder_map = folder_map
         self._map_window = None
@@ -321,8 +331,20 @@ class MainWindow(QMainWindow):
             widget.peekRequested.connect(self._open_peek)
             widget.cursorMoved.connect(
                 lambda w=widget: self._quick_follow(w))
+            widget.cursorMoved.connect(
+                lambda w=widget: self._edit_follow(w))
             widget.basketRequested.connect(self._fill_basket)
             widget.commandRequested.connect(self._on_command)
+            widget.tabDragging.connect(
+                lambda index, where, copy, w=widget:
+                self._on_tab_dragging(w, index, where, copy))
+            widget.tabDropped.connect(
+                lambda index, where, copy, w=widget:
+                self._on_tab_dropped(w, index, where, copy))
+            widget.tabSendRequested.connect(
+                lambda index, copy, w=widget:
+                self._send_tab(w, index, self._widgets[1 - self._widgets.index(w)],
+                               None, copy))
         if self._commands is not None:
             self._commands.changed.connect(self._fill_tools)
             self._commands.changed.connect(self._share_command_keys)
@@ -812,6 +834,14 @@ class MainWindow(QMainWindow):
                                       "into it to zoom; Ctrl+Q again puts it away.")
         self._quick_action.triggered.connect(self.toggle_quick_view)
         view.addAction(self._quick_action)
+        self._edit_action = QAction("Quick edit in the other pane", self, checkable=True)
+        self._edit_action.setShortcut(QKeySequence("Shift+F4"))
+        self._edit_action.setShortcutContext(Qt.WindowShortcut)
+        self._edit_action.setToolTip("The other pane becomes an editor for the text "
+                                     "file under the cursor. Ctrl+S saves; Esc goes "
+                                     "back to the list; Shift+F4 again closes it.")
+        self._edit_action.triggered.connect(self.toggle_quick_edit)
+        view.addAction(self._edit_action)
         grid = QAction("Thumbnail grid", self, checkable=True)
         grid.setShortcut(QKeySequence("Ctrl+Shift+P"))
         grid.setShortcutContext(Qt.WindowShortcut)
@@ -1753,8 +1783,15 @@ class MainWindow(QMainWindow):
         return self._quick is not None and self._quick.isVisible()
 
     def toggle_quick_view(self, *_args) -> None:
-        """Ctrl+Q: lay quick view over the other pane, or take it away."""
-        if self.quick_view_on:
+        """Ctrl+Q: lay quick view over the other pane, or take it away.
+
+        0.64: from quick edit it switches to quick view -- after asking about
+        unsaved changes -- rather than opening a second panel on top."""
+        if self.quick_edit_on:
+            if not self.close_quick_edit():
+                self._quick_action.setChecked(False)
+                return
+        elif self.quick_view_on:
             self.close_quick_view()
             return
         if self._previews is None:
@@ -1774,6 +1811,7 @@ class MainWindow(QMainWindow):
                 lambda: self._current_widget()._open_current())  # noqa: SLF001
             self._quick.viewRequested.connect(
                 lambda: self._current_widget().view_current())
+            self._quick.editRequested.connect(self.toggle_quick_edit)
             self._previews.ready.connect(self._on_quick_ready)
             self._previews.unavailable.connect(
                 lambda path, why: self._quick.problem(path, why)
@@ -1870,6 +1908,176 @@ class MainWindow(QMainWindow):
     def _on_quick_ready(self, path: str, answer) -> None:
         if self.quick_view_on:
             self._quick.show_answer(path, paths.leaf(path), answer)
+
+    # ---------------------------------------------------------- 0.64 quick edit
+
+    @property
+    def quick_edit_on(self) -> bool:
+        return self._edit is not None and self._edit.isVisible()
+
+    def toggle_quick_edit(self, *_args) -> None:
+        """Shift+F4: lay quick edit over the other pane, or take it away.
+
+        From quick view it is a switch: the view goes and the editor takes
+        its place, on the same file."""
+        if self.quick_edit_on:
+            self.close_quick_edit()
+            return
+        if self._texts is None:
+            self._edit_action.setChecked(False)
+            self.statusBar().showMessage("quick edit is not available in this window", 6000)
+            return
+        if self.quick_view_on:
+            self.close_quick_view()
+        from app.ui.quickedit import QuickEdit
+
+        if self._edit is None:
+            self._edit = QuickEdit(self)
+            self._edit.apply_tokens(self._tokens)
+            self._edit.backRequested.connect(self.focus_active_pane)
+            self._edit.saveRequested.connect(self._save_edit)
+            self._edit.viewRequested.connect(self.toggle_quick_view)
+            self._edit.closeRequested.connect(self.close_quick_edit)
+            self._texts.loaded.connect(self._on_edit_loaded)
+            self._texts.unavailable.connect(
+                lambda path, why: self._edit.problem(path, why)
+                if self.quick_edit_on else None)
+            self._texts.saved.connect(self._on_edit_saved)
+            self._texts.saveFailed.connect(self._on_edit_save_failed)
+            for widget in self._widgets:
+                widget.installEventFilter(self)
+        self._edit.set_wrap(bool(self._config.get("quickedit.wrap")))
+        self._place_edit(1 - self._active)
+        self._edit.show()
+        self._edit.raise_()
+        self._edit_action.setChecked(True)
+        self._edit_follow(self._current_widget(), focus=True)
+
+    def close_quick_edit(self) -> bool:
+        """Take quick edit away, asking first about unsaved changes. False
+        when the answer was to keep editing -- the panel stays."""
+        if self._edit is None or not self._edit.isVisible():
+            return True
+        if not self._release_edit("closing quick edit", closing=True):
+            self._edit_action.setChecked(True)
+            return False
+        self._finish_closing_edit()
+        return True
+
+    def _finish_closing_edit(self) -> None:
+        self._edit_close_after_save = False
+        self._edit.hide()
+        self._edit_over = None
+        self._edit_action.setChecked(False)
+        if self._texts is not None:
+            self._texts.cancel()
+        self.focus_active_pane()
+
+    def _release_edit(self, doing: str, *, closing: bool = False) -> bool:
+        """True when the file in the editor may be let go of: nothing unsaved,
+        or the person said to discard it. Save closes once the save lands
+        when `closing`, and is False here either way, since it has not."""
+        if self._edit is None or not self._edit.dirty:
+            return True
+        name = paths.leaf(self._edit.path)
+        answer = dialogs.choose(
+            self, title="Unsaved changes",
+            text=f"{name} has changes that are not saved.",
+            note=f"They are lost on {doing} unless you save them.",
+            answers=[("save", "Save"), ("discard", "Discard changes"),
+                     ("keep", "Keep editing")],
+            cancel="keep")
+        if answer == "discard":
+            return True
+        if answer == "save":
+            self._edit_close_after_save = closing
+            self._save_edit()
+        return False
+
+    def _place_edit(self, over: int) -> None:
+        self._edit_over = over
+        widget = self._widgets[over]
+        self._edit.set_side("left" if over == 1 else "right")
+        top_left = widget.mapTo(self, widget.rect().topLeft())
+        self._edit.setGeometry(top_left.x(), top_left.y(), widget.width(), widget.height())
+        self._edit.raise_()
+
+    def _edit_follow(self, widget, *, focus: bool = False) -> None:
+        """The pane being read moved its cursor: open what it is on now --
+        unless the editor holds unsaved changes, which keep it where it is."""
+        if not self.quick_edit_on or widget is not self._current_widget():
+            return
+        if self._edit.dirty:
+            return
+        target = widget.peek_target()
+        if target is None:
+            row = widget.current_row()
+            entry = self._current_pane().current.model.entry(row) if row >= 0 else None
+            self._edit.not_a_file(entry.name if entry is not None else "..")
+            self._texts.cancel()
+            return
+        path, entry = target
+        self._edit_focus_wanted = focus or getattr(self, "_edit_focus_wanted", False)
+        if path == self._edit.path and (self._edit.opened is not None
+                                        or self._texts.pending == path):
+            if focus:
+                self._edit.focus_editor()
+            return
+        self._edit.waiting(path, entry.name)
+        self._texts.load(path)
+
+    def _on_edit_loaded(self, path: str, opened) -> None:
+        if not self.quick_edit_on:
+            return
+        self._edit.show_file(opened, paths.leaf(path))
+        if getattr(self, "_edit_focus_wanted", False) and path == self._edit.path:
+            self._edit_focus_wanted = False
+            self._edit.focus_editor()
+
+    def _save_edit(self, *, force: bool = False) -> None:
+        if self._edit is None or self._texts is None:
+            return
+        opened = self._edit.opened
+        if opened is None or opened.readonly:
+            return
+        self._edit.saving()
+        self._texts.save(opened, self._edit.text(), force=force)
+
+    def _on_edit_saved(self, path: str, opened, converted: bool) -> None:
+        if self._edit is not None:
+            self._edit.saved(opened, converted)
+        self.statusBar().showMessage(f"saved {paths.leaf(path)}"
+                                     + (" as UTF-8" if converted else ""), 5000)
+        folder = paths.parent(path)
+        for pane in self._panes:
+            if folder and pane.current.path.lower() == folder.lower():
+                pane.check_now()
+        if self._edit_close_after_save and self.quick_edit_on \
+                and not self._edit.dirty:
+            self._finish_closing_edit()
+
+    def _on_edit_save_failed(self, path: str, why: str, changed: bool) -> None:
+        self._edit_close_after_save = False
+        if self._edit is not None:
+            self._edit.save_failed()
+        name = paths.leaf(path)
+        if not changed:
+            dialogs.choose(self, title="Not saved", text=f"{name} was not saved.",
+                           note=why, answers=[("ok", "OK")], cancel="ok")
+            return
+        answer = dialogs.choose(
+            self, title="Changed on disk",
+            text=f"{name} changed on disk after quick edit opened it.",
+            note="Saving now writes over that change. Reloading shows the file as "
+                 "it is now and drops what you typed here.",
+            answers=[("overwrite", "Save over it"), ("reload", "Reload"),
+                     ("keep", "Keep editing")],
+            cancel="keep")
+        if answer == "overwrite":
+            self._save_edit(force=True)
+        elif answer == "reload" and self._edit is not None:
+            self._edit.waiting(path, name)
+            self._texts.load(path)
 
     def _on_viewer_showing(self, path: str) -> None:
         widget = self._current_widget()
@@ -2105,6 +2313,8 @@ class MainWindow(QMainWindow):
             "listing.placeholders": lambda _v: [w.update_placeholders()
                                                 for w in widgets],
             "transfers.taskbar": lambda _v: self._update_taskbar(),
+            "quickedit.wrap": lambda v: self._edit.set_wrap(bool(v))
+            if self._edit is not None else None,
             "rail.capacity": lambda _v: self._rebuild_rail(),
             "network.ping": lambda _v: self._health.configure()
             if self._health is not None else None,
@@ -2264,6 +2474,8 @@ class MainWindow(QMainWindow):
             self._peek.apply_tokens(tokens)
         if self._quick is not None:
             self._quick.apply_tokens(tokens)
+        if self._edit is not None:
+            self._edit.apply_tokens(tokens)
         if self._viewer is not None:
             # And the fourth, for the same reason and with the same trap: the
             # backdrop behind a picture is painted, so a viewer left open behind
@@ -2970,6 +3182,11 @@ class MainWindow(QMainWindow):
         return self._widgets[self._active]
 
     def _switch_pane(self) -> None:
+        if self.quick_edit_on:
+            # 0.64: as for quick view -- Tab goes into the editor and Esc
+            # comes back; Tab inside the editor is a tab character.
+            self._edit.focus_editor()
+            return
         if self.quick_view_on:
             # 0.52: the other pane is a picture for now, so Tab goes into it
             # (to zoom and pan) and back, rather than into a listing nobody can
@@ -2990,6 +3207,10 @@ class MainWindow(QMainWindow):
                 and event.type() in (QEvent.Resize, QEvent.Move) \
                 and watched is self._widgets[self._quick_over]:
             self._place_quick(self._quick_over)
+        if self._edit_over is not None and self.quick_edit_on \
+                and event.type() in (QEvent.Resize, QEvent.Move) \
+                and watched is self._widgets[self._edit_over]:
+            self._place_edit(self._edit_over)
         if event.type() == QEvent.MouseButtonPress and isinstance(watched, QWidget):
             self._follow_press(watched)
         return super().eventFilter(watched, event)
@@ -3063,6 +3284,71 @@ class MainWindow(QMainWindow):
             # than covering the listing somebody is now using.
             self._place_quick(1 - index)
             self._quick_follow(self._widgets[index])
+        if self.quick_edit_on and self._edit_over == index:
+            self._place_edit(1 - index)
+
+    # ------------------------------------------------------- 0.64 tab drags
+
+    def _tab_target(self, source, where) -> "PaneWidget | None":
+        """The other pane, if `where` on screen is over it."""
+        for widget in self._widgets:
+            if widget is source or not widget.isVisible():
+                continue
+            if widget.rect().contains(widget.mapFromGlobal(where)):
+                return widget
+        return None
+
+    def _on_tab_dragging(self, source, index: int, where, copy: bool) -> None:
+        """A tab held outside its strip: say on the other pane what letting go
+        there would do. Nothing moves until the release."""
+        target = self._tab_target(source, where) if index >= 0 else None
+        for widget in self._widgets:
+            if widget is not target:
+                widget.show_tab_drop("")
+        if target is None:
+            return
+        pane = self._panes[self._widgets.index(source)]
+        state = pane.tab_state(index)
+        name = paths.leaf(state["path"]) if state else "tab"
+        verb = "copy" if copy or len(pane.tabs) <= 1 else "move"
+        target.show_tab_drop(f"{verb} the {name} tab here")
+
+    def _on_tab_dropped(self, source, index: int, where, copy: bool) -> None:
+        """A tab let go over the other pane: it goes there, at the place in
+        the strip it was dropped on, and that pane takes the keyboard.
+
+        Moved by default and copied with Ctrl, as the user asked. The last
+        tab in a pane is copied either way -- a pane is never left with no tab
+        -- and the status line says so, so it does not look like a move that
+        failed.
+        """
+        target = self._tab_target(source, where)
+        for widget in self._widgets:
+            widget.show_tab_drop("")
+        if target is not None:
+            self._send_tab(source, index, target, target.tab_drop_index(where), copy)
+
+    def _send_tab(self, source, index: int, target, at: int | None, copy: bool) -> None:
+        """Put the tab at `index` in `source`'s pane into `target`'s, at `at`."""
+        from_pane = self._panes[self._widgets.index(source)]
+        to_index = self._widgets.index(target)
+        to_pane = self._panes[to_index]
+        state = from_pane.tab_state(index)
+        if state is None:
+            return
+        if len(to_pane.tabs) >= MAX_TABS:
+            self.statusBar().showMessage("That pane has as many tabs as it can hold", 6000)
+            return
+        kept = copy or len(from_pane.tabs) <= 1
+        if not to_pane.receive_tab(state, at):
+            return
+        if not kept:
+            from_pane.take_tab(index)
+        elif not copy:
+            self.statusBar().showMessage(
+                "Copied the tab: the last tab in a pane stays where it is", 6000)
+        self._set_active(to_index)
+        target.focus_listing()
 
     def _sync_flat_action(self) -> None:
         """The View menu's tick follows the tab in front of the active pane."""
@@ -3412,6 +3698,10 @@ class MainWindow(QMainWindow):
         process goes, the call it was inside does not. Nothing is lost either
         way, which is why the dialog does not try to explain it.
         """
+        if self.quick_edit_on and self._edit.dirty \
+                and not self._release_edit("closing the window"):
+            event.ignore()
+            return
         running = self._transfers.active
         if running:
             names = [f"{job.label} to {job.destination}" if job.destination

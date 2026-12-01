@@ -33,7 +33,8 @@ def render(path: str, out: str, *, theme: str, accent: str, density: str,
            backdrop: str = "solid",
            viewer: str = "", cell: int = 128, commands: bool = False,
            stale: bool = False, options: str = "", peek: str = "",
-           settings: dict | None = None, quick: str = "", typed: str = "") -> str:
+           settings: dict | None = None, quick: str = "", typed: str = "",
+           edit: str = "") -> str:
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
@@ -47,6 +48,7 @@ def render(path: str, out: str, *, theme: str, accent: str, density: str,
     from app.core.pane import Pane
     from app.core.previews import Previews
     from app.core.siblings import Siblings
+    from app.core.textedit import TextFiles
     from app.core.sizes import FolderSizes
     from app.core.thumbnails import Thumbnails
     from app.core.transfers import TransferQueue
@@ -110,7 +112,8 @@ def render(path: str, out: str, *, theme: str, accent: str, density: str,
         Pane(bridge, config, "right", icons, overlays, None, sizes, siblings,
              clipboard=clipboard, previews=previews, thumbnails=thumbnails),
         volumes, TransferQueue(), None, Favorites(config), capacity,
-        None, _invented_network(bridge, config), backdrop=backdrop)
+        None, _invented_network(bridge, config), backdrop=backdrop,
+        texts=TextFiles(bridge, config))
     volumes.refresh()
     icons.start()
     overlays.start()
@@ -215,6 +218,38 @@ def render(path: str, out: str, *, theme: str, accent: str, density: str,
                                     deadline=_time.monotonic() + 10, logix=True,
                                     details=True)
             panel.show_answer(panel.path, quick, answer)
+            QTimer.singleShot(300, app.quit)
+            app.exec()
+
+    if edit:
+        # 0.64: quick edit over the right pane, on the named file in the left,
+        # with a line typed so the unsaved state is what is drawn.
+        widget = window._widgets[0]  # noqa: SLF001
+        model = window._panes[0].current.model  # noqa: SLF001
+        row = model.row_of(edit)
+        window._set_active(0)  # noqa: SLF001
+        if row >= 0:
+            widget._go_to(row)  # noqa: SLF001
+        window.toggle_quick_edit()
+        QTimer.singleShot(1500, app.quit)
+        app.exec()
+        panel = window._edit  # noqa: SLF001
+        if row >= 0 and panel is not None:
+            # The worker cannot read a path off Windows, so the file is read
+            # here, the way the worker would, and handed to the panel.
+            from app.core.textedit import Opened
+            from app.io import textfile
+
+            full = os.path.join(path, edit)
+            got = textfile.read(full)
+            panel.waiting(full, edit)
+            panel.show_file(Opened(path=full, text=got["text"], form=got["form"],
+                                   mtime=got["mtime"], size=got["size"]), edit)
+        if panel is not None and panel.opened is not None:
+            cursor = panel.editor.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            panel.editor.setTextCursor(cursor)
+            panel.editor.insertPlainText("# a line typed here, not saved yet\n")
             QTimer.singleShot(300, app.quit)
             app.exec()
 
@@ -718,6 +753,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="the commands editor rather than the window")
     parser.add_argument("--quick", default="", metavar="NAME",
                         help="quick view over the right pane, on this file in the left")
+    parser.add_argument("--edit", default="", metavar="NAME",
+                        help="quick edit over the right pane, on this file in the left")
     parser.add_argument("--type", default="", metavar="TEXT", dest="typed",
                         help="type this into the left pane's listing, which filters it")
     parser.add_argument("--peek", default="", metavar="NAME",
@@ -774,7 +811,7 @@ def main(argv: list[str] | None = None) -> int:
                      pane_preview=args.preview_pane, viewer=args.viewer, flat=args.flat,
                      cell=args.cell, backdrop=args.backdrop, stale=args.stale,
                      options=args.options, peek=args.peek, settings=settings,
-                     quick=args.quick, typed=args.typed))
+                     quick=args.quick, typed=args.typed, edit=args.edit))
         return 0
 
     from app.theme.tokens import THEMES

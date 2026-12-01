@@ -437,6 +437,19 @@ QFrame[role="quickview"] QLabel[role="quicktag"] {{
     font-weight: 600;
 }}
 QLabel[role="quickname"] {{ color: {txt_0}; font-weight: 600; }}
+/* 0.64: the small buttons in the quick view and quick edit headers --
+   Edit, Save, View, Close. The stale bar's retry, at the header's size. */
+QToolButton[role="quickbutton"] {{
+    background: transparent;
+    border: 1px solid {line};
+    border-radius: {radius_sm};
+    color: {txt_1};
+    padding: 1px 10px;
+}}
+QToolButton[role="quickbutton"]:hover {{ background: {bg_3}; color: {txt_0}; }}
+QToolButton[role="quickbutton"]:pressed {{ background: {bg_4}; }}
+QToolButton[role="quickbutton"]:disabled {{ color: {txt_2}; border-color: {line_soft}; }}
+QLabel[role="quickstate"] {{ color: {warn}; }}
 
 /* 0.53: the Logix card. Drawn on the panel's own ground; tiles, boxes and
    slots one step up, chips one step further, the controller's slot and the
@@ -501,6 +514,20 @@ QPlainTextEdit[role="preview"] {{
     selection-background-color: {accent_soft};
     selection-color: {accent_text};
 }}
+
+/* 0.64: quick edit. The preview's ground with the primary text colour --
+   this is text being written, not text being glanced at -- and a border that
+   lights with the accent while it has the keyboard, as the panel does. */
+QPlainTextEdit[role="quickedit"] {{
+    background: {bg_1};
+    color: {txt_0};
+    border: 1px solid {line_soft};
+    border-radius: {radius_sm};
+    padding: 2px 4px;
+    selection-background-color: {accent_soft};
+    selection-color: {accent_text};
+}}
+QPlainTextEdit[role="quickedit"]:focus {{ border: 1px solid {accent_line}; }}
 
 /* The viewer. `bg_0`, the darkest surface in every set, because the thing in
    the middle of it is a photograph and everything around one should be quieter

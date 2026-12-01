@@ -51,6 +51,14 @@ added on top is control over the order rather than an escape from it: a job that
 has not started can be moved up, moved down or held, and the queue takes the
 first one that is not being held.
 
+0.64 loosened one thing inside a job, not between jobs: when either end is a
+share, the small files of a copy or move go several at a time
+(`Job.lanes`, `_SmallFiles`). Over SMB a small file is round trips, not bytes,
+and waiting them out one file after another is what made a folder of drawings
+slower here than in Explorer. Conflicts, counts, progress and the removal of
+a moved source stay on the main thread; a lane only writes one file beside
+its target and renames it, through the same `_write` as everything else.
+
 **Scan before copying.** A byte total that grows while the bar moves is not a
 progress bar. The walk costs one pass over the tree and buys a total that means
 something, and it is where an unreadable source is found -- before anything has
@@ -147,6 +155,15 @@ UNBUFFERED_FROM = 256 * 1024 * 1024
 #: than the questions: a folder of 50,000 files listed to copy three into it
 #: is the wrong trade.
 LIST_DESTINATION_FROM = 16
+
+#: 0.64: files smaller than this may be copied several at a time (`Job.lanes`)
+#: when either end is on a share. A small file over SMB is almost all waiting
+#: -- open, create, a few writes, set the times, close, rename, each a round
+#: trip -- and one file at a time waits those out end to end, which is why a
+#: folder of two thousand drawings took minutes. Several in flight wait at the
+#: same time. A large file is not latency-bound, already has `CopyFileEx`
+#: keeping requests in flight, and goes alone as before.
+PARALLEL_BELOW = 16 * 1024 * 1024
 
 _COPY_FILE_FAIL_IF_EXISTS = 0x1
 _COPY_FILE_NO_BUFFERING = 0x1000
@@ -876,41 +893,68 @@ class Runner:
     def _transfer(self, job: Job, items: list[Item], totals: Totals,
                   total_bytes: int) -> None:
         present = _Destination(items)
-        for item in items:
-            self._checkpoint(job)
-            if item.is_dir:
+        lanes = _lanes_for(job, items)
+        small = _SmallFiles(self, job, totals, total_bytes, present, lanes) \
+            if lanes > 1 else None
+        try:
+            for item in items:
+                self._checkpoint(job)
+                if small is not None:
+                    small.reap()
+                if item.is_dir:
+                    try:
+                        os.makedirs(paths.api(item.target), exist_ok=True)
+                    except OSError as exc:
+                        totals.failed += 1
+                        self._emit(job.id, Progress.FAILED_ITEM,
+                                   _retryable(item.source, os.path.dirname(item.target)),
+                                   message=_describe(exc))
+                    continue
+
+                target = item.target
+                if small is not None and small.writing(target):
+                    # Two sources landing on one name -- case, on a share a
+                    # POSIX client wrote to. The first has to be on disk, and
+                    # in `present`, before the second can be asked about.
+                    small.drain()
+                if present.has(target):
+                    if small is not None:
+                        # A conflict is settled with nothing in flight: a
+                        # rename counts names on disk, and a name still being
+                        # written is not on disk yet.
+                        small.drain()
+                    action = self._decide(job, item)
+                    if action is Conflict.SKIP:
+                        totals.skipped += 1
+                        continue
+                    if action is Conflict.RENAME:
+                        target = _unique(target)
+
+                if small is not None:
+                    if small.takes(item):
+                        small.submit(item, target)
+                        continue
+                    small.drain()
+
                 try:
-                    os.makedirs(paths.api(item.target), exist_ok=True)
+                    self._copy_file(job, item, target, totals, total_bytes)
+                except _Cancelled:
+                    raise
                 except OSError as exc:
                     totals.failed += 1
                     self._emit(job.id, Progress.FAILED_ITEM,
                                _retryable(item.source, os.path.dirname(item.target)),
                                message=_describe(exc))
-                continue
-
-            target = item.target
-            if present.has(target):
-                action = self._decide(job, item)
-                if action is Conflict.SKIP:
-                    totals.skipped += 1
                     continue
-                if action is Conflict.RENAME:
-                    target = _unique(target)
-
-            try:
-                self._copy_file(job, item, target, totals, total_bytes)
-            except _Cancelled:
-                raise
-            except OSError as exc:
-                totals.failed += 1
-                self._emit(job.id, Progress.FAILED_ITEM,
-                           _retryable(item.source, os.path.dirname(item.target)),
-                           message=_describe(exc))
-                continue
-            totals.copied += 1
-            present.add(target)
-            if job.kind is JobKind.MOVE:
-                self._remove_source(job, item, totals, target)
+                totals.copied += 1
+                present.add(target)
+                if job.kind is JobKind.MOVE:
+                    self._remove_source(job, item, totals, target)
+            if small is not None:
+                small.drain()
+        finally:
+            if small is not None:
+                small.close()
 
     def _copy_file(self, job: Job, item: Item, target: str, totals: Totals,
                    total_bytes: int) -> None:
@@ -919,24 +963,34 @@ class Runner:
         Not `shutil.copyfile`: that would copy a 4GB file with no way to stop
         and nothing to report while it ran.
         """
-        last_error: OSError | None = None
         # Where the byte count stood before the first attempt. A retry rewrites
         # the file from the start, so the count has to go back with it or a
         # locked file that succeeds on the third try reports three times its
         # size and the total stops meaning anything.
         started_at = totals.bytes
-        for attempt, delay in enumerate((0.0,) + RETRY_DELAYS):
+        self._copy_with_retries(
+            job, item, target,
+            attempt=lambda: self._stream(job, item, target, totals, total_bytes),
+            before=lambda: setattr(totals, "bytes", started_at),
+            wait=lambda seconds: self._wait(job, seconds))
+
+    def _copy_with_retries(self, job: Job, item: Item, target: str, *,
+                           attempt: Callable[[], None], before: Callable[[], None],
+                           wait: Callable[[float], None]) -> None:
+        """The bounded retry on a locked file, for one file however it is copied."""
+        last_error: OSError | None = None
+        for number, delay in enumerate((0.0,) + RETRY_DELAYS):
             if delay:
-                self._wait(job, delay)
-            totals.bytes = started_at
+                wait(delay)
+            before()
             try:
-                self._stream(job, item, target, totals, total_bytes)
+                attempt()
                 return
-            except _Cancelled:
+            except (_Cancelled, _Stopped):
                 raise
             except OSError as exc:
                 last_error = exc
-                if not _worth_retrying(exc) or attempt == len(RETRY_DELAYS):
+                if not _worth_retrying(exc) or number == len(RETRY_DELAYS):
                     raise
         if last_error is not None:  # pragma: no cover - the loop always raises
             raise last_error
@@ -961,6 +1015,21 @@ class Runner:
             totals.bytes = done_before + done
             self._tick(job, name, done, item.size, totals.bytes, total_bytes)
 
+        self._write(job, item, target, progress, lambda: self._checkpoint(job))
+        self._tick(job, name, item.size, item.size, totals.bytes, total_bytes,
+                   force=True)
+
+    def _write(self, job: Job, item: Item, target: str,
+               progress: Callable[[int], None],
+               checkpoint: Callable[[], None]) -> None:
+        """The bytes of one file onto a partial beside `target`, then the rename.
+
+        Shared by the one-at-a-time path and the small-file lanes (0.64), so
+        there is one implementation of the write-beside-and-rename however
+        many files are in flight. `checkpoint` is the only thing that differs:
+        the queue's own on the main thread, which also takes control messages,
+        and a lane's, which only reads what the main thread took.
+        """
         # Set only once a partial of ours exists, so a failure never removes
         # somebody else's file that happened to have the partial's name.
         partial: str | None = None
@@ -970,23 +1039,23 @@ class Runner:
                 # only where the bytes come from differs.
                 partial = _partial_name(target)
                 archive.extract(item.member[0], item.member[1], partial,
-                                progress=progress,
-                                checkpoint=lambda: self._checkpoint(job))
+                                progress=progress, checkpoint=checkpoint)
             elif win32file is not None:
-                partial = self._copy_native(job, item, target, progress)
+                partial = self._copy_native(job, item, target, progress,
+                                            checkpoint=checkpoint)
             else:
                 partial = _partial_name(target)
-                self._copy_portable(job, item, partial, progress)
+                self._copy_portable(job, item, partial, progress,
+                                    checkpoint=checkpoint)
             _replace_onto(partial, target)
         except BaseException:
             if partial is not None:
                 _discard(partial)
             raise
-        self._tick(job, name, item.size, item.size, totals.bytes, total_bytes,
-                   force=True)
 
     def _copy_native(self, job: Job, item: Item, target: str,
-                     progress: Callable[[int], None]) -> str:
+                     progress: Callable[[int], None], *,
+                     checkpoint: Callable[[], None] | None = None) -> str:
         """`CopyFileEx` onto a partial name, which is returned once written.
 
         The partial is created with fail-if-exists rather than looked for
@@ -999,14 +1068,17 @@ class Runner:
             flags |= _COPY_FILE_NO_BUFFERING
         partial = target + PARTIAL_SUFFIX
         try:
-            self._copy_file_ex(job, item.source, partial, flags, progress)
+            self._copy_file_ex(job, item.source, partial, flags, progress,
+                               checkpoint=checkpoint)
         except FileExistsError:
             partial = _partial_name(target)
-            self._copy_file_ex(job, item.source, partial, flags, progress)
+            self._copy_file_ex(job, item.source, partial, flags, progress,
+                               checkpoint=checkpoint)
         return partial
 
     def _copy_file_ex(self, job: Job, source: str, partial: str, flags: int,
-                      progress: Callable[[int], None]) -> None:
+                      progress: Callable[[int], None], *,
+                      checkpoint: Callable[[], None] | None = None) -> None:
         """One `CopyFileEx`, with the checkpoint in its progress routine.
 
         The routine cannot raise into Windows, so a cancel is carried out of it
@@ -1020,10 +1092,11 @@ class Runner:
         fraction of the time, which is the trade.
         """
         stopped: list[BaseException] = []
+        check = checkpoint or (lambda: self._checkpoint(job))
 
         def routine(total: int, transferred: int, *_rest: Any) -> int:
             try:
-                self._checkpoint(job)
+                check()
                 progress(transferred)
             except BaseException as exc:  # noqa: BLE001 - carried out below
                 stopped.append(exc)
@@ -1049,13 +1122,15 @@ class Runner:
             raise stopped[0]
 
     def _copy_portable(self, job: Job, item: Item, partial: str,
-                       progress: Callable[[int], None]) -> None:
+                       progress: Callable[[int], None], *,
+                       checkpoint: Callable[[], None] | None = None) -> None:
         """The loop that ran everywhere until 0.29.14, kept for off Windows."""
+        check = checkpoint or (lambda: self._checkpoint(job))
         with (open(paths.api(item.source), "rb") as source,
               open(paths.api(partial), "wb") as sink):
             done = 0
             while True:
-                self._checkpoint(job)
+                check()
                 chunk = source.read(CHUNK)
                 if not chunk:
                     break
@@ -1228,6 +1303,187 @@ class Runner:
         })
 
 
+def _lanes_for(job: Job, items: list[Item]) -> int:
+    """How many files this job may have in flight: `Job.lanes` when either end
+    is on a share and there is more than one small file, otherwise one.
+
+    Local to local stays one at a time. Two writes at once on one spinning
+    disk is the seek storm the queue's one-job-at-a-time rule exists to avoid,
+    and on a local SSD a small file is over before a second one would help.
+    """
+    if job.lanes <= 1:
+        return 1
+    ends = {paths.volume_key(job.destination)}
+    ends.update(paths.volume_key(source) for source in job.sources)
+    if ends == {paths.LOCAL_VOLUME_KEY}:
+        return 1
+    small = 0
+    for item in items:
+        if not item.is_dir and item.member is None and item.size < PARALLEL_BELOW:
+            small += 1
+            if small > 1:
+                return job.lanes
+    return 1
+
+
+class _Lane:
+    """A lane's view of the job's state: read-only, because only the main
+    thread takes control messages off the queue."""
+
+    def __init__(self, runner: "Runner", job: Job) -> None:
+        self._runner = runner
+        self._job = job
+
+    def check(self) -> None:
+        runner, job = self._runner, self._job
+        while True:
+            if runner.stopping:
+                raise _Stopped()
+            if job.id in runner.cancelled:
+                raise _Cancelled()
+            if not (runner.paused or job.id in runner.held):
+                return
+            time.sleep(0.1)
+
+    def wait(self, seconds: float) -> None:
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            self.check()
+            time.sleep(min(0.1, max(0.0, until - time.monotonic())))
+
+
+class _SmallFiles:
+    """0.64: the small files of one job, several at a time, on threads.
+
+    Everything that decides anything stays on the main thread: conflicts and
+    the questions they raise, the counts, the progress events, the removal of
+    a moved source. A lane only runs `_write` -- the same write beside and
+    rename onto the target as one file at a time -- so both invariants of the
+    engine hold exactly as they did, for each file: nothing half written ever
+    wears the real name, and a move deletes a source only once its copy has
+    been checked by size, which happens here, on the main thread, after the
+    lane has finished.
+
+    Threads rather than processes: each one spends its time inside
+    `CopyFileEx` or a read, which let go of the GIL, and a cancel has to
+    reach them through the runner's state rather than across another queue.
+    """
+
+    def __init__(self, runner: "Runner", job: Job, totals: Totals, total_bytes: int,
+                 present: "_Destination", lanes: int) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        self._runner = runner
+        self._job = job
+        self._totals = totals
+        self._total_bytes = total_bytes
+        self._present = present
+        self._lanes = lanes
+        self._lane = _Lane(runner, job)
+        self._pool = ThreadPoolExecutor(max_workers=lanes,
+                                        thread_name_prefix="fm-ops-lane")
+        #: future -> (item, target, the bytes it has written so far as [n])
+        self._flight: dict[Any, tuple[Item, str, list[int]]] = {}
+        self._targets: set[str] = set()
+        self._finished_bytes = totals.bytes
+        self._last_name = ""
+
+    def takes(self, item: Item) -> bool:
+        return item.member is None and item.size < PARALLEL_BELOW
+
+    def writing(self, target: str) -> bool:
+        return target.casefold() in self._targets
+
+    def submit(self, item: Item, target: str) -> None:
+        while len(self._flight) >= self._lanes:
+            self._wait_for_one()
+        if not self._flight:
+            # A large file may have gone alone since the last small one, and
+            # its bytes are in the totals but not in this count.
+            self._finished_bytes = self._totals.bytes
+        done = [0]
+
+        def progress(written: int) -> None:
+            done[0] = written
+
+        def run() -> None:
+            self._runner._copy_with_retries(
+                self._job, item, target,
+                attempt=lambda: self._runner._write(self._job, item, target,
+                                                    progress, self._lane.check),
+                before=lambda: progress(0),
+                wait=self._lane.wait)
+
+        future = self._pool.submit(run)
+        self._flight[future] = (item, target, done)
+        self._targets.add(target.casefold())
+        self._last_name = os.path.basename(item.source)
+
+    def reap(self) -> None:
+        """Settle the files that have finished, on the main thread."""
+        if not self._flight:
+            return          # the totals are the one-at-a-time path's just now
+        stop: BaseException | None = None
+        for future in [f for f in self._flight if f.done()]:
+            item, target, _done = self._flight.pop(future)
+            self._targets.discard(target.casefold())
+            error = future.exception()
+            runner, job, totals = self._runner, self._job, self._totals
+            if isinstance(error, (_Cancelled, _Stopped)):
+                stop = stop or error
+                continue
+            if error is not None and not isinstance(error, OSError):
+                stop = stop or error
+                continue
+            if isinstance(error, OSError):
+                totals.failed += 1
+                runner._emit(job.id, Progress.FAILED_ITEM,
+                             _retryable(item.source, os.path.dirname(item.target)),
+                             message=_describe(error))
+                continue
+            self._finished_bytes += item.size
+            totals.copied += 1
+            self._present.add(target)
+            if job.kind is JobKind.MOVE:
+                runner._remove_source(job, item, totals, target)
+        self._count()
+        if stop is not None:
+            raise stop
+
+    def drain(self) -> None:
+        """Wait until nothing is in flight, staying answerable meanwhile."""
+        while self._flight:
+            self._wait_for_one()
+        self.reap()
+
+    def close(self) -> None:
+        """Let every lane end -- on a cancel they stop at their next check and
+        remove their partials -- before the job reports anything."""
+        from concurrent.futures import wait
+
+        if self._flight:
+            wait(list(self._flight))
+            try:
+                self.reap()
+            except (_Cancelled, _Stopped):
+                pass
+        self._pool.shutdown(wait=True)
+
+    def _wait_for_one(self) -> None:
+        from concurrent.futures import FIRST_COMPLETED, wait
+
+        self._runner._checkpoint(self._job)
+        wait(list(self._flight), timeout=0.1, return_when=FIRST_COMPLETED)
+        self.reap()
+
+    def _count(self) -> None:
+        totals = self._totals
+        totals.bytes = self._finished_bytes + sum(done[0] for _i, _t, done
+                                                  in self._flight.values())
+        self._runner._tick(self._job, self._last_name, 0, 0, totals.bytes,
+                           self._total_bytes)
+
+
 # --------------------------------------------------------------------------
 # The parent side.
 # --------------------------------------------------------------------------
@@ -1263,11 +1519,12 @@ class Transfers:
                conflict: Conflict = Conflict.ASK, rename: str = "",
                into: Iterable[str] = (), part_size: int = 0,
                redate: tuple[str, str] = (), skip: Iterable[str] = (),
-               only: Iterable[str] = ()) -> int:
+               only: Iterable[str] = (), lanes: int = 1) -> int:
         job = Job(id=next(self._ids), kind=kind, sources=tuple(sources),
                   destination=destination, conflict=conflict, rename=rename,
                   into=tuple(into), part_size=int(part_size),
-                  redate=tuple(redate), skip=tuple(skip), only=tuple(only))
+                  redate=tuple(redate), skip=tuple(skip), only=tuple(only),
+                  lanes=max(1, int(lanes)))
         with self._lock:
             self._ensure()
             self._inbox.put(("enqueue", job))

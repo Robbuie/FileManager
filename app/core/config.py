@@ -139,6 +139,8 @@ DEFAULTS: dict[str, Any] = {
     # a block arriving. Not the length of the paste: the worker beats between
     # blocks, and each beat starts this again.
     "timeout.paste_remote": 120.0,
+    # 0.64: quick edit reading a whole text file, and writing it back.
+    "timeout.text": 30.0,
     "timeout.drives": 10.0,
     "timeout.free_space": 10.0,
     # Eject waits for Windows to ask every program holding the drive, which is
@@ -362,6 +364,12 @@ DEFAULTS: dict[str, Any] = {
     # 0.58: a sync File Compare sends goes into the queue without this window
     # coming forward to ask again; on, it asks before removing or replacing.
     "transfers.ask_outside": False,
+    # 0.64: small files (under 16 MB) a copy or move to or from a share has
+    # in flight at once. 1 is one at a time, as before 0.64. Local to local
+    # is always one at a time.
+    "transfers.parallel": 4,
+    # 0.64: quick edit wraps long lines at the panel's edge.
+    "quickedit.wrap": False,
     # 0.40: a folder sorted by clicking a heading keeps that order, and gets it
     # back the next time it is opened (`core/sorts.py`). `listing.sorts` is the
     # memory itself, by lower-cased path: [column, 0 ascending / 1 descending].

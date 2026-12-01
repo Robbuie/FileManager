@@ -18,8 +18,11 @@ because `os.path.join` would otherwise write it somewhere else entirely.
 
 from __future__ import annotations
 
+import queue
 import struct
+import threading
 from dataclasses import dataclass
+from typing import Any, BinaryIO, Callable
 
 #: Bytes in one `FILEDESCRIPTORW`: flags, CLSID, SIZEL, POINTL, attributes,
 #: three FILETIMEs, the size as two words, and a 260-character name.
@@ -31,6 +34,15 @@ FD_CREATETIME = 0x0008
 FD_WRITESTIME = 0x0020
 FD_FILESIZE = 0x0040
 FILE_ATTRIBUTE_DIRECTORY = 0x10
+
+#: 0.64: bytes asked of a `FileContents` stream at a time. Every `Read` is a
+#: request across the Remote Desktop channel and an answer back, so a bigger
+#: one is fewer round trips; 1 MB was 0.62's figure.
+READ_BLOCK = 4 * 1024 * 1024
+
+#: Blocks read ahead of the writer. Bounded so a destination slower than the
+#: session holds at most this many blocks in memory, not the whole file.
+WRITE_DEPTH = 4
 
 #: FILETIME counts 100 ns from 1601; this is 1970 in those units.
 _EPOCH_AS_FILETIME = 116444736000000000
@@ -90,3 +102,79 @@ def safe_parts(name: str) -> list[str] | None:
     if any(any(c in part for c in '<>"|?*') or ord(min(part)) < 32 for part in parts):
         return None
     return parts
+
+
+class BlockWriter:
+    """0.64: writes a file on a thread of its own while the next block is read.
+
+    Until 0.64 the paste read a block across the session, then wrote it to the
+    folder, then read the next: the two waits added up, and on a share the
+    write is a network round trip of its own. With the write here, the read of
+    block n+1 overlaps the write of block n, which is the pipelining
+    `CopyFileEx` gives the queue for nothing.
+
+    The reads stay on the caller's thread on purpose. The stream is a COM
+    object belonging to the thread that took it off the clipboard, and that
+    thread is also the one sending heartbeats and taking a cancel -- so `put`
+    keeps calling `beat` while it waits for room, rather than blocking where
+    the watchdog would hear silence.
+    """
+
+    def __init__(self, handle: BinaryIO, *, depth: int = WRITE_DEPTH) -> None:
+        self._handle = handle
+        self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=max(1, depth))
+        self._error: BaseException | None = None
+        self._abandoned = False
+        self.written = 0
+        self._thread = threading.Thread(target=self._run, name="fm-paste-writer",
+                                        daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            block = self._queue.get()
+            if block is None:
+                return
+            if self._error is not None or self._abandoned:
+                continue            # draining after a failure, so `put` never blocks
+            try:
+                self._handle.write(block)
+                self.written += len(block)
+            except BaseException as exc:  # noqa: BLE001 - handed back to the reader
+                self._error = exc
+
+    def put(self, block: bytes, beat: Callable[[], Any] = lambda: None) -> None:
+        """Queue a block, raising the writer's failure if it has had one."""
+        while True:
+            if self._error is not None:
+                raise self._error
+            try:
+                self._queue.put(block, timeout=0.25)
+                return
+            except queue.Full:
+                beat()
+
+    def finish(self, beat: Callable[[], Any] = lambda: None) -> None:
+        """Wait for every block to be written; raise if any write failed."""
+        self.put_end(beat)
+        while self._thread.is_alive():
+            self._thread.join(0.25)
+            if self._thread.is_alive():
+                beat()
+        if self._error is not None:
+            raise self._error
+
+    def abandon(self) -> None:
+        """Stop writing after a cancel or a failed read. Returns once the
+        thread has let go of the handle, so the caller can close and remove it."""
+        self._abandoned = True
+        self.put_end()
+        self._thread.join()
+
+    def put_end(self, beat: Callable[[], Any] = lambda: None) -> None:
+        while self._thread.is_alive():
+            try:
+                self._queue.put(None, timeout=0.25)
+                return
+            except queue.Full:
+                beat()

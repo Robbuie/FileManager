@@ -863,6 +863,54 @@ class Confirm(Dialog):
         layout.addWidget(buttons)
 
 
+class Choice(Dialog):
+    """0.64: a question with several answers, each named for what it does --
+    "Save", "Discard changes", "Keep editing" -- rather than Yes, No and
+    Cancel, whose meaning depends on how the question was worded. The first
+    answer is the default; Esc gives `cancel`."""
+
+    def __init__(self, parent: QWidget | None, *, title: str, text: str,
+                 answers: list[tuple[str, str]], cancel: str, note: str = "") -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setMinimumWidth(440)
+        self.answer = cancel
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        headline = QLabel(text)
+        headline.setWordWrap(True)
+        layout.addWidget(headline)
+        if note:
+            detail = QLabel(note)
+            detail.setWordWrap(True)
+            detail.setProperty("role", "note")
+            layout.addWidget(detail)
+        buttons = QDialogButtonBox()
+        for position, (value, label) in enumerate(answers):
+            role = QDialogButtonBox.RejectRole if value == cancel \
+                else QDialogButtonBox.AcceptRole
+            button = buttons.addButton(label, role)
+            button.clicked.connect(lambda _c=False, v=value: self._answer(v))
+            if position == 0:
+                button.setDefault(True)
+        layout.addWidget(buttons)
+
+    def _answer(self, value: str) -> None:
+        self.answer = value
+        self.accept()
+
+
+def choose(parent: QWidget, *, title: str, text: str, answers: list[tuple[str, str]],
+           cancel: str, note: str = "") -> str:
+    """The value of the answer chosen; `cancel` for Esc or the window closed."""
+    dialog = Choice(parent, title=title, text=text, answers=answers,
+                    cancel=cancel, note=note)
+    if dialog.exec() != QDialog.Accepted:
+        return cancel
+    return dialog.answer
+
+
 def confirm(parent: QWidget, *, title: str, text: str, action: str,
             names: list[str] | None = None) -> bool:
     return Confirm(parent, title=title, text=text, action=action,

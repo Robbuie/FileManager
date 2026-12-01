@@ -62,6 +62,8 @@ class QuickView(QFrame):
     stepRequested = Signal(int)
     openRequested = Signal()
     viewRequested = Signal()
+    #: 0.64: switch to quick edit on the same file.
+    editRequested = Signal()
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -89,6 +91,17 @@ class QuickView(QFrame):
         head.addWidget(self._name, 1)
         head.addWidget(self._where)
         head.addWidget(self._zoom)
+        # 0.64: quick view and quick edit are one panel in two modes; this
+        # is the way across from this side, as Shift+F4 is from the keyboard.
+        from PySide6.QtWidgets import QToolButton
+
+        self._edit = QToolButton()
+        self._edit.setProperty("role", "quickbutton")
+        self._edit.setText("Edit")
+        self._edit.setToolTip("Edit this file here (Shift+F4)")
+        self._edit.setFocusPolicy(Qt.NoFocus)
+        self._edit.clicked.connect(self.editRequested.emit)
+        head.addWidget(self._edit)
 
         self._image = ImageView()
         self._image.zoomChanged.connect(self._show_zoom)
@@ -268,7 +281,7 @@ class QuickView(QFrame):
         if self.hasFocus():
             self._keys.setText("+ - zoom   F fit   1 one to one   I details   Tab back")
         else:
-            self._keys.setText("Tab zoom   Ctrl+Q close")
+            self._keys.setText("Tab zoom   Shift+F4 edit   Ctrl+Q close")
 
     # ------------------------------------------------------------ keys
 

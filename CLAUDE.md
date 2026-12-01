@@ -359,6 +359,9 @@ F3   view the file under the cursor
 Ctrl+P  the preview pane      Ctrl+Shift+P  the thumbnail grid
 Ctrl+Q  quick view: the other pane shows the file under the cursor (0.52);
         Tab into it to zoom, Tab or Esc back. Quit is Alt+F4
+Shift+F4  quick edit: the other pane edits the text file under the cursor
+        (0.64); Ctrl+S saves, Esc back to the list, Tab back in. From quick
+        view it switches over; Ctrl+Q switches back
 
 External commands, which are a table rather than code (0.17)
 F9   PowerShell here       Shift+F9  Command prompt here
@@ -400,6 +403,7 @@ Alt+1 .. Alt+9  by number  Ctrl+Shift+L  lock this one
 Ctrl+Enter  the folder under the cursor, in a new tab
 middle click  a folder in a tab behind; a tab in the strip, closed
 double click  the empty part of the strip, a new tab
+drag a tab onto the other pane  it moves there; Ctrl leaves a copy (0.64)
 
 Dragging (0.29.13)
 drag rows onto the other pane or a folder  copy there, after the F5 prompt
@@ -942,6 +946,30 @@ bubble to the pane: `QAbstractItemView` answers a printable key with its own
   On a right-click, the app's everyday verbs are top level, the rest under
   More, and Explorer's entries under one Explorer submenu with Properties
   beside it (`menu.shell_inline` puts them back inline).
+- **A request that lasts as long as a transfer gets a lane of its own.**
+  Deadlines run from submission, so anything queued behind a long request in
+  a worker expires and the watchdog kills the worker -- and the long request
+  with it. That is how the Remote Desktop paste died after about thirty
+  seconds until 0.64: the folder checks queued behind it. `pool.LONG_OPS`
+  goes to a third worker per volume (`LONG_SUFFIX`); anything added that
+  holds a worker for minutes belongs there or in the queue, never in the
+  main lane.
+- **Small files over a share go several at a time, and only the bytes are
+  concurrent.** Since 0.64 `ops._SmallFiles` runs `_write` for files under
+  `PARALLEL_BELOW` on `Job.lanes` threads when either end is not local.
+  Everything that decides -- conflicts and their questions, counts, progress
+  events, `_remove_source` -- stays on the main thread, and only the main
+  thread takes control messages; a lane reads the runner's state through
+  `_Lane.check`. Two rules: anything in flight is drained before a conflict
+  is acted on (a rename counts names on disk, and a name still being written
+  is not there yet), and a target already in flight drains before it is
+  asked about. A large file drains the lanes and goes alone.
+- **Quick edit writes, so it keeps the queue's write rule.** `io/textfile.py`
+  reads the whole file or refuses it, keeps its encoding, BOM and line
+  ending, writes beside and renames, and refuses to write over a file whose
+  size or date moved since the read unless the person said to. The editor
+  stops following the cursor while it holds unsaved text; nothing unsaved
+  is let go of without `dialogs.choose`.
 - **A drive letter can be present and dead at the same time.** Presence in
   `WNetGetConnection` is not reachability, and treating it as such reintroduces
   the startup hang.

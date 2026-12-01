@@ -186,6 +186,17 @@ class Op(str, Enum):
     #: `{"files": n, "bytes": n}` so far; the reply is `{"files": n,
     #: "folders": n, "bytes": n, "skipped": [name], "failed": {name: reason}}`.
     PASTE_VIRTUAL = "paste_virtual"
+    #: 0.64: quick edit. The whole text of the file at `path`, refused with
+    #: ERROR for a binary file or one over `textfile.MAX_EDIT_BYTES`. The reply
+    #: is `{"text", "form": {encoding, bom, newline, mixed}, "mtime", "size",
+    #: "readonly"}`.
+    READ_TEXT = "read_text"
+    #: 0.64: write `args["text"]` over the file at `path` in `args["form"]`,
+    #: beside and renamed. Refused with ERROR and `{"changed": True}` when
+    #: the file is not the `args["mtime"]` and `args["size"]` it was read
+    #: at, unless `args["force"]`. The reply is `{"mtime", "size", "form",
+    #: "converted"}`.
+    WRITE_TEXT = "write_text"
 
     #: Delete `args["names"]` from the folder at `path`, to the Recycle Bin
     #: unless `args["permanent"]`. Several names in one request rather than one
@@ -658,6 +669,9 @@ class Job:
     #: Logix clearing them out of the day it was copied from. A source that is
     #: a file goes only if it matches too.
     only: tuple[str, ...] = ()
+    #: 0.64: how many small files a copy or move may have in flight at once
+    #: when either end is on a share. 1 is the queue as it always was.
+    lanes: int = 1
 
 
 def destination_of(job: Job, source: str) -> str:

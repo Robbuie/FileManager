@@ -25,7 +25,7 @@ import ntpath
 import os.path
 import time
 from dataclasses import dataclass, field
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from PySide6.QtCore import QObject, Signal
 
@@ -361,8 +361,13 @@ class TransferQueue(QObject):
     removing = Signal(tuple)
 
     def __init__(self, parent: QObject | None = None, *, history_path: str = "",
-                 past: list[dict] | None = None) -> None:
+                 past: list[dict] | None = None,
+                 lanes: Callable[[], int] | None = None) -> None:
         super().__init__(parent)
+        #: 0.64: how many small files a copy or move to or from a share may
+        #: have in flight (`transfers.parallel`), read as each job starts so
+        #: a change in Options applies to the next job without an applier.
+        self._lanes = lanes or (lambda: 1)
         self.jobs: dict[int, JobState] = {}
         self.order: list[int] = []
         self.paused = False
@@ -699,6 +704,13 @@ class TransferQueue(QObject):
         only = tuple(only)
         if only:
             extra["only"] = only
+        if kind in (JobKind.COPY, JobKind.MOVE):
+            try:
+                lanes = int(self._lanes())
+            except (TypeError, ValueError):
+                lanes = 1
+            if lanes > 1:
+                extra["lanes"] = lanes
         job_id = self._transfers.submit(kind, sources, destination,
                                         conflict=conflict, **extra)
         self.jobs[job_id] = JobState(id=job_id, kind=kind, destination=destination,

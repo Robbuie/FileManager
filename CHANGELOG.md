@@ -5,6 +5,66 @@ change gets an entry and a version bump.
 
 ## [Unreleased]
 
+## [0.64.0]
+
+### Fixed
+- **A paste from a Remote Desktop session no longer stops after about thirty
+  seconds.** The paste ran in the same background process that re-reads the
+  folder on screen every few seconds. Those re-reads queued behind the paste,
+  ran out of time after twenty seconds, and the watchdog then restarted the
+  process -- with the paste in it. The paste now has a process of its own, so
+  nothing waits behind it and it is only stopped if it goes quiet itself.
+- **The Remote Desktop paste is faster.** Each file is read across the session
+  in 4 MB pieces instead of 1 MB, and written to the folder while the next
+  piece is being read, instead of one after the other.
+  Not checked here: a real RDP paste of one large file (over a minute), a
+  folder of many small files, and the speed against Explorer's paste.
+
+### Added
+- **Small files are copied several at a time over the network.** When either
+  end of a copy or move is a share, files under 16 MB go four at a time. A
+  small file over a network is mostly waiting for the server to answer, so
+  a folder of hundreds of drawings or project files finishes much sooner.
+  Large files, and copies between local disks, still go one at a time.
+  Every file is still written beside its name and renamed into place, a
+  moved file is still removed only after its copy is checked, and a
+  conflict still stops and asks -- the files in flight finish first.
+  Settings > Transfers > "Small files copied at once over a network" sets
+  the number; "One at a time" is the old behaviour.
+  Not checked here: the speed against Explorer on a share, a folder of a few
+  thousand small files and one of a few large ones; pause, cancel and a
+  conflict in the middle of such a copy.
+- **Drag a tab to the other pane.** Drag a tab out of its strip and let go
+  over the other pane: the tab moves there, with its folder, its back and
+  forward history and its lock, at the place in the strip it was let go
+  over. Hold Ctrl to leave a copy behind. The last tab in a pane is always
+  copied, since a pane cannot be left with no tab. The status line of the
+  pane under the pointer says what letting go will do. The tab's right-click
+  menu has "Move to the other pane" and "Copy to the other pane" too.
+- **Quick edit (Shift+F4).** The other pane becomes an editor for the text
+  file under the cursor, the way Ctrl+Q makes it a viewer. The keyboard goes
+  into the editor; Ctrl+S saves; Esc goes back to the list and Tab back into
+  the editor. While nothing is changed it follows the cursor like quick view;
+  once something is typed it stays on that file and says "unsaved" until it
+  is saved. Closing it, switching to quick view or closing the window with
+  unsaved changes asks Save, Discard changes or Keep editing.
+  - The file is saved in the encoding and line endings it had -- UTF-8,
+    UTF-8 with a BOM, UTF-16, or Windows-1252, and CRLF, LF or CR -- shown
+    under the editor. Text the old encoding cannot hold is saved as UTF-8,
+    and the status line says so.
+  - A save is written beside the file and renamed onto it, so a save that
+    fails part way leaves the old file whole. If the file changed on disk
+    after it was opened, the save stops and asks: Save over it, Reload, or
+    Keep editing.
+  - Read-only files open read-only. Binary files, files over 8 MB and files
+    inside archives are refused with a reason.
+  - From quick view, Shift+F4 or the new Edit button switches to quick edit
+    on the same file; from quick edit, Ctrl+Q or View switches back.
+    Settings > Previews > "Quick edit wraps long lines" turns on wrapping.
+  Not checked here: saving to a share, a file open in another program
+  (Windows refuses the rename and the save says so), a Windows-1252 file
+  with accented characters, and the changed-on-disk question.
+
 ## [0.63.0]
 
 ### Fixed

@@ -87,7 +87,7 @@ RESERVED: frozenset[str] = frozenset({
     "Del", "Shift+Del", "Ins", "Backspace", "Space", "Tab", "Esc",
     "Ctrl+A", "Ctrl+Shift+A", "Ctrl+B", "Ctrl+Shift+B", "Ctrl+C", "Ctrl+D", "Ctrl+F",
     "Ctrl+Shift+F", "Ctrl+J", "Ctrl+L", "Ctrl+P",
-    "Ctrl+Shift+P", "Ctrl+Q", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+T",
+    "Ctrl+Shift+P", "Ctrl+Q", "Shift+F4", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+T",
     "Ctrl+Shift+T", "Ctrl+U", "Ctrl+V", "Ctrl+W", "Ctrl+Shift+W", "Ctrl+X",
     "Ctrl+Shift+C", "Ctrl+Shift+D", "Ctrl+Shift+L", "Ctrl+Shift+M",
     "Ctrl+Shift+Space", "Ctrl+Enter", "Alt+Left", "Alt+Right", "Ctrl+K",

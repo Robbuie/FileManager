@@ -34,7 +34,7 @@ from dataclasses import replace
 from typing import Any
 
 from app.io import archive, decode, elevate, gdi, gitstatus, holders, paths, search
-from app.io import virtualfiles
+from app.io import textfile, virtualfiles
 from app.io.protocol import (
     BATCH_SIZE,
     HASH_ALGORITHMS,
@@ -158,11 +158,13 @@ def run(inbox: Any, outbox: Any, control: Any) -> None:
 
 #: 0.41: what may not happen inside an archive, which is read-only here.
 _ARCHIVE_WRITES = frozenset({Op.MKDIR, Op.RENAME, Op.RENAME_MANY, Op.DELETE,
-                             Op.ATTRIBUTES, Op.LINK, Op.PASTE_VIRTUAL})
+                             Op.ATTRIBUTES, Op.LINK, Op.PASTE_VIRTUAL,
+                             Op.WRITE_TEXT})
 #: Reads that ask Windows about a real file, which a name inside an archive is
 #: not. Answered with a plain refusal; the callers already treat a failure as
 #: "no badge", "no icon", "no marks".
-_ARCHIVE_UNKNOWN = frozenset({Op.OVERLAY, Op.FILE_ICON, Op.GIT, Op.LOGIX})
+_ARCHIVE_UNKNOWN = frozenset({Op.OVERLAY, Op.FILE_ICON, Op.GIT, Op.LOGIX,
+                              Op.READ_TEXT})
 #: Reads about the place rather than the file, answered for the folder the
 #: archive is in: how much room there is, where a terminal opens.
 _ARCHIVE_HOST = frozenset({Op.FREE_SPACE, Op.RUN})
@@ -246,6 +248,10 @@ def _handle(request: Request, outbox: Any, control: Any, cancelled: set[int]) ->
         _link_target(request, outbox)
     elif request.op is Op.PASTE_VIRTUAL:
         _paste_virtual(request, outbox, control, cancelled)
+    elif request.op is Op.READ_TEXT:
+        _read_text(request, outbox)
+    elif request.op is Op.WRITE_TEXT:
+        _write_text(request, outbox)
     elif request.op is Op.DELETE:
         _delete(request, outbox)
     elif request.op is Op.PING:
@@ -2695,6 +2701,61 @@ def _link_target(request: Request, outbox: Any) -> None:
     outbox.put(Reply(request.id, Status.OK, payload=answer))
 
 
+def _read_text(request: Request, outbox: Any) -> None:
+    """0.64: a text file whole, for quick edit. See `app/io/textfile.py`."""
+    try:
+        payload = textfile.read(request.path)
+    except textfile.NotText as exc:
+        outbox.put(Reply(request.id, Status.ERROR, message=str(exc)))
+        return
+    except OSError as exc:
+        outbox.put(_failure(request, exc))
+        return
+    outbox.put(Reply(request.id, Status.OK, payload=payload))
+
+
+#: Hidden, system and archive: the attributes a save carries from the old file
+#: to the new one. Read-only is refused before writing, and the rest are
+#: Windows' to decide for a new file.
+_KEPT_ATTRIBUTES = 0x2 | 0x4 | 0x20
+
+
+def _write_text(request: Request, outbox: Any) -> None:
+    """0.64: quick edit's save. Beside and renamed, refused over a file that
+    changed since it was read; then the old file's creation date and its
+    hidden, system and archive attributes go onto the new one, so a save
+    looks like an edit rather than a new file to anything that sorts by them."""
+    args = request.args
+    try:
+        answer = textfile.write(
+            request.path, str(args.get("text", "")),
+            textfile.Form.from_dict(args.get("form")),
+            expect_mtime=args.get("mtime"), expect_size=args.get("size"),
+            force=bool(args.get("force")))
+    except textfile.Changed as exc:
+        outbox.put(Reply(request.id, Status.ERROR, message=exc.strerror or str(exc),
+                         payload={"changed": True}))
+        return
+    except OSError as exc:
+        outbox.put(_failure(request, exc))
+        return
+    try:
+        _set_times(request.path, None, answer.pop("created", None))
+    except OSError:
+        pass  # the text is saved; its creation date is a nicety
+    kept = int(answer.pop("attributes", 0)) & _KEPT_ATTRIBUTES
+    if kept and win32file is not None:
+        try:
+            win32file.SetFileAttributes(paths.api(request.path), kept)
+        except Exception:  # noqa: BLE001 - as above
+            pass
+    try:
+        answer["mtime"] = os.stat(paths.api(request.path)).st_mtime
+    except OSError:
+        pass
+    outbox.put(Reply(request.id, Status.OK, payload=answer))
+
+
 def _paste_virtual(request: Request, outbox: Any, control: Any, cancelled: set[int]) -> None:
     """0.62.2: the clipboard's path-less files, written into a folder.
 
@@ -2802,13 +2863,21 @@ def _paste_virtual(request: Request, outbox: Any, control: Any, cancelled: set[i
                 with open(paths.api(temp), "xb") as out:
                     if content.tymed == pythoncom.TYMED_ISTREAM:
                         stream = content.data
-                        while True:
-                            beat()
-                            block = stream.Read(1 << 20)
-                            if not block:
-                                break
-                            out.write(block)
-                            written_bytes += len(block)
+                        # 0.64: the write on its own thread, so reading the
+                        # next block across the session overlaps it.
+                        writer = virtualfiles.BlockWriter(out)
+                        try:
+                            while True:
+                                beat()
+                                block = stream.Read(virtualfiles.READ_BLOCK)
+                                if not block:
+                                    break
+                                writer.put(block, beat)
+                                written_bytes += len(block)
+                            writer.finish(beat)
+                        except BaseException:
+                            writer.abandon()
+                            raise
                     else:
                         block = bytes(content.data or b"")
                         if entry.size is not None:

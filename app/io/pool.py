@@ -96,14 +96,38 @@ SIDE_OPS = frozenset({Op.OVERLAY, Op.FILE_ICON, Op.THUMBNAIL, Op.PREVIEW, Op.DIR
 #: Appended to a volume's key to name its side lane.
 SIDE_SUFFIX = " +side"
 
+#: 0.64: the requests that hold a worker for as long as a transfer takes, and
+#: so get a third lane of their own.
+#:
+#: A paste from a Remote Desktop session is a write of however many megabytes
+#: across the session's clipboard channel, and in the main lane every check
+#: of the folder on screen queued behind it. A check's deadline runs from
+#: submission, so twenty seconds into any paste the check expired, the
+#: watchdog read the worker as wedged and killed it -- and the paste with it.
+#: That was "the transfer cancels after about thirty seconds". In the side
+#: lane it would do the same to previews and thumbnails instead. Its own lane
+#: waits on nothing and nothing waits on it; its deadline is still measured
+#: from its own last heartbeat.
+LONG_OPS = frozenset({Op.PASTE_VIRTUAL})
+
+#: Appended to a volume's key to name its long lane.
+LONG_SUFFIX = " +long"
+
+#: Every lane a volume can have, by suffix. `kill` and `retry` go through all.
+LANE_SUFFIXES = ("", SIDE_SUFFIX, LONG_SUFFIX)
+
 
 def lane_key(op: Op, path: str) -> str:
-    """Which worker a request goes to: the shell host, a volume's main lane,
-    or that volume's side lane."""
+    """Which worker a request goes to: the shell host, or a volume's main,
+    side or long lane."""
     if op in HOST_OPS:
         return MENU_HOST
     key = paths.volume_key(path)
-    return key + SIDE_SUFFIX if op in SIDE_OPS else key
+    if op in SIDE_OPS:
+        return key + SIDE_SUFFIX
+    if op in LONG_OPS:
+        return key + LONG_SUFFIX
+    return key
 
 
 @dataclass
@@ -215,8 +239,8 @@ class WorkerPool:
         """
         key = paths.volume_key(path)
         with self._lock:
-            targets = [t for t in (self._workers.get(key),
-                                   self._workers.get(key + SIDE_SUFFIX)) if t is not None]
+            targets = [t for t in (self._workers.get(key + suffix)
+                                   for suffix in LANE_SUFFIXES) if t is not None]
         for target in targets:
             self._restart(target, expired=set())
         return bool(targets)
@@ -225,8 +249,8 @@ class WorkerPool:
         """Clear the unreachable mark on a volume so requests are accepted again."""
         key = paths.volume_key(path)
         with self._lock:
-            self._restarts.pop(key, None)
-            self._restarts.pop(key + SIDE_SUFFIX, None)
+            for suffix in LANE_SUFFIXES:
+                self._restarts.pop(key + suffix, None)
 
     def retry_host(self) -> None:
         """The same, for the shell host.

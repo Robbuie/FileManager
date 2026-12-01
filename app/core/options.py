@@ -328,6 +328,12 @@ OPTIONS: tuple[Option, ...] = (
            "the exposure, the location as numbers, and a brightness "
            "histogram. Read from the file itself; nothing is looked up.",
            new=True, words=("exif", "camera", "gps", "histogram")),
+    Option("quickedit.wrap", "previews", "Quick edit wraps long lines",
+           "Shift+F4 makes the other pane an editor for the text file under "
+           "the cursor. On, a line longer than the pane wraps at its edge; "
+           "off, it scrolls sideways. The file is saved with its own line "
+           "endings either way.", heading="Quick edit", new=True,
+           words=("editor", "text", "wrap", "notepad")),
     Option("preview.peek_motion", "previews", "Peek grows out of the row",
            "Off opens the card in place. Also off whenever animations are.",
            heading="Peek", needs=("listing.space", "peek"), new=True),
@@ -342,6 +348,14 @@ OPTIONS: tuple[Option, ...] = (
            "the queue and this window stays where it is. On, the window comes "
            "forward and asks once more before anything is removed or replaced.",
            new=True, words=("file compare", "queue", "confirm", "handoff")),
+    _choice("transfers.parallel", "transfers", "Small files copied at once over a network",
+            ((1, "One at a time"), (2, "2"), (4, "4"), (8, "8")),
+            "When either end of a copy or move is on a share, files under "
+            "16 MB go this many at a time. A small file over a network is "
+            "mostly waiting on round trips, so several at once finish much "
+            "sooner. Large files, and copies between local disks, still go "
+            "one at a time.",
+            new=True, words=("speed", "slow", "network", "parallel", "threads", "smb")),
     Option("duplicate.logix_clean_original", "transfers",
            "Duplicate Logix clears the backups out of the original",
            "After the copy, the .BAK, .Sem and .Wrk files under the folder it was copied from "
