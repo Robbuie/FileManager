@@ -5,6 +5,20 @@ change gets an entry and a version bump.
 
 ## [Unreleased]
 
+## [0.65.0]
+
+### Added
+- **One pane (Ctrl+Shift+O).** Hides the inactive pane so the one in use
+  takes the whole width of the window. Tab shows the other pane in the same
+  place, so the two still take turns, and F5, F6 and Ctrl+Shift+M still
+  work with the hidden pane: the copy and move prompts name its folder
+  before anything moves. Quick view and quick edit bring the second pane
+  back while they are open, since they are drawn over it. Turning it off
+  puts both panes back at the widths they had. Options > Listing > One
+  pane, and Ctrl+K finds it by name.
+  Not checked here: Tab, F5 and quick view with the switch on, in the
+  running window.
+
 ## [0.64.0]
 
 ### Fixed

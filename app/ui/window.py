@@ -548,6 +548,10 @@ class MainWindow(QMainWindow):
         # own keys and nothing else, which is what a window built without a
         # table gets and is the right answer for it.
         self._share_command_keys()
+        #: 0.65: whether only the active pane is on screen right now, and the
+        #: splitter's sizes from before the other one was hidden.
+        self._single_now = False
+        self._pane_sizes: list[int] | None = None
         self._active = 0
         self._set_active(0)
         if self._accent_source is not None:
@@ -917,6 +921,21 @@ class MainWindow(QMainWindow):
             lambda checked: self.apply_setting("rail.shown", bool(checked)))
         self._bound["rail.shown"] = rail
         view.addAction(rail)
+        single = QAction("One pane", self, checkable=True)
+        single.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        single.setShortcutContext(Qt.WindowShortcut)
+        single.setChecked(bool(self._config.get("panes.single")))
+        single.setToolTip("Hide the other pane so this one has the whole width. "
+                          "Tab shows the other one in its place; F5 and F6 "
+                          "still copy and move to it.")
+        single.triggered.connect(
+            lambda checked: self.apply_setting("panes.single", bool(checked)))
+        self._bound["panes.single"] = single
+        # 0.50's rule: a switch lives in Options and in `_switches`, not on
+        # View. The menu it is in is never shown, so the window carries the
+        # action as well, which is what lets Ctrl+Shift+O fire.
+        self._switches.addAction(single)
+        self.addAction(single)
         unc = QAction("Show UNC paths", self, checkable=True)
         unc.setChecked(bool(self._config.get("left.show_unc")))
         unc.triggered.connect(self._set_show_unc)
@@ -1314,6 +1333,47 @@ class MainWindow(QMainWindow):
         """Put the rail's mark on the folder the active pane is showing."""
         if self._rail is not None:
             self._rail.set_current(self._current_pane().display())
+
+    def _sync_single(self, *, both: bool = False) -> None:
+        """0.65: one pane on screen, or both.
+
+        Hidden rather than collapsed, for the rail's reason: a section of zero
+        width is one the handle can be dragged back out of by accident. The
+        pane that is hidden is always the inactive one, so Tab -- which makes
+        the other pane active -- shows it in the same place, and everything
+        that means "the other pane" (F5, F6, Ctrl+Shift+M) still means the
+        hidden one: the transfer prompt names the folder before anything
+        moves. Quick view and quick edit are laid over the other pane's
+        geometry, so while either is open both panes are shown (`both`).
+        The widths from before hiding are put back when both return.
+        """
+        overlay = both or self.quick_view_on or self.quick_edit_on
+        single = bool(self._config.get("panes.single")) and not overlay
+        if single and not self._single_now:
+            self._pane_sizes = self._splitter.sizes()
+        for index, widget in enumerate(self._widgets):
+            widget.setVisible(not single or index == self._active)
+        if self._single_now and not single:
+            sizes = self._pane_sizes or []
+            if len(sizes) >= 2 and min(sizes[-2:]) > 0:
+                self._splitter.setSizes(sizes)
+            else:
+                # Hidden before the window was ever laid out (the setting was
+                # on at startup), so there are no widths to go back to.
+                self._splitter.setSizes(self._even_sizes())
+        self._single_now = single
+        # Lay the splitter out now rather than on the next event, so an
+        # overlay placed straight after this reads the pane's real geometry.
+        self._splitter.refresh()
+
+    def _even_sizes(self) -> list[int]:
+        """The rail at its width, if it is there, and the panes halves of the rest."""
+        total = self._splitter.width()
+        if self._rail is None:
+            return [total // 2, total - total // 2]
+        width = self._splitter.sizes()[0] if self._rail.isVisible() else 0
+        rest = max(200, total - width)
+        return [width, rest // 2, rest - rest // 2]
 
     def _measure_local_drives(self) -> None:
         if self._capacity is not None:
@@ -1818,6 +1878,7 @@ class MainWindow(QMainWindow):
                 if self.quick_view_on else None)
             for widget in self._widgets:
                 widget.installEventFilter(self)
+        self._sync_single(both=True)
         self._place_quick(1 - self._active)
         self._quick.show()
         self._quick.raise_()
@@ -1831,6 +1892,7 @@ class MainWindow(QMainWindow):
         self._quick.hide()
         self._quick_over = None
         self._quick_action.setChecked(False)
+        self._sync_single()
         if self._previews is not None and self._quick.path \
                 and self._previews.pending == self._quick.path:
             self._previews.cancel()
@@ -1947,6 +2009,7 @@ class MainWindow(QMainWindow):
             for widget in self._widgets:
                 widget.installEventFilter(self)
         self._edit.set_wrap(bool(self._config.get("quickedit.wrap")))
+        self._sync_single(both=True)
         self._place_edit(1 - self._active)
         self._edit.show()
         self._edit.raise_()
@@ -1969,6 +2032,7 @@ class MainWindow(QMainWindow):
         self._edit.hide()
         self._edit_over = None
         self._edit_action.setChecked(False)
+        self._sync_single()
         if self._texts is not None:
             self._texts.cancel()
         self.focus_active_pane()
@@ -2283,6 +2347,7 @@ class MainWindow(QMainWindow):
             "icons.overlays": self._set_overlays,
             "icons.per_file": self._set_file_icons,
             "rail.shown": self._toggle_rail,
+            "panes.single": lambda _v: self._sync_single(),
             "favorites.bar": self._set_favorites_bar,
             "preview.thumbnails": self._set_thumbnails,
             "preview.shell": self._set_shell_previews,
@@ -3274,7 +3339,11 @@ class MainWindow(QMainWindow):
         tokens = getattr(self, "_pane_tokens", None)
         if tokens is not None:
             self._splitter.set_glow_colour(tokens[index]["accent"])
-        self._splitter.glow_on(self._widgets[index])
+        # One pane: the pane just made active is shown and the other hidden,
+        # and the glow lands on it at once -- a move from a pane that is no
+        # longer on screen would start from nowhere.
+        self._sync_single()
+        self._splitter.glow_on(self._widgets[index], animate=not self._single_now)
         self._sync_rail_mark()
         self._sync_flat_action()
         if self.quick_view_on and self._quick_over == index:

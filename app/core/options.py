@@ -213,6 +213,11 @@ OPTIONS: tuple[Option, ...] = (
            "A slow folder shows grey rows and a running count until the first "
            "names arrive, instead of an empty pane.", new=True,
            words=("skeleton", "loading", "slow")),
+    Option("panes.single", "listing", "One pane",
+           "Only the active pane is shown, with the whole width. Tab shows "
+           "the other one in its place, and F5 and F6 still copy and move "
+           "to it. Ctrl+Shift+O.", new=True,
+           words=("single", "hide", "pane", "wide")),
     Option("pane.header", "listing", "Folder header",
            "The folder's name above the listing, and a bar of what it holds "
            "by kind of file."),
