@@ -30,6 +30,10 @@ class Status(str, Enum):
     DENIED = "denied"        # access refused; retrying will not help
     GONE = "gone"            # path or volume no longer reachable
     ERROR = "error"          # anything else, with detail in `message`
+    #: 0.66: the worker has taken the request off its queue and begun it.
+    #: Answered to the pool, never passed to a caller: it is what lets the
+    #: watchdog tell a request that is running from one still waiting.
+    STARTED = "started"
 
 
 class Op(str, Enum):
@@ -414,6 +418,10 @@ class Reply:
     payload: Any = None
     message: str = ""
     seq: int = 0
+    #: 0.66: a TIMEOUT for a request that never started, because the worker
+    #: was busy with an earlier one the whole time. Says nothing about the
+    #: volume, and callers must not read it as the share going away.
+    waited: bool = False
 
 
 #: The longest a WALK goes without sending anything. See `Op.WALK`.

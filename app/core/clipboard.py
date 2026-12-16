@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import re
 import struct
+import sys
 from typing import Iterable
 
 from PySide6.QtCore import QMimeData, QObject, QUrl, Signal
@@ -63,6 +64,41 @@ DROP_EFFECT = 'application/x-qt-windows-mime;value="Preferred DropEffect"'
 #: Nothing here can copy those through the queue, so a paste of them is
 #: handed to Explorer's own paste -- see `Pane.paste`.
 VIRTUAL_FILES = 'application/x-qt-windows-mime;value="FileGroupDescriptorW"'
+
+#: `CF_HDROP` from the Windows headers: the format a list of paths travels in.
+CF_HDROP = 15
+
+#: The Windows name inside `VIRTUAL_FILES`, for asking Windows directly.
+VIRTUAL_FILES_NAME = "FileGroupDescriptorW"
+
+
+def available(format_name: str | int) -> bool | None:
+    """0.66: whether the clipboard offers a format, asked without its owner.
+
+    `QClipboard.mimeData` asks through the OLE clipboard, and for files
+    copied inside a Remote Desktop session every question goes to the
+    program that holds them, Remote Desktop's clipboard helper. While a paste
+    is running that program is busy sending the file across the connection,
+    and the question waits behind it -- on the UI thread, which is the whole
+    window not answering. `IsClipboardFormatAvailable` reads the list of
+    formats Windows already keeps and sends nothing to anybody.
+
+    None where it cannot be asked this way (off Windows, no pywin32): the
+    caller falls back to Qt, which is what the tests exercise.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import win32clipboard
+    except Exception:  # noqa: BLE001 - absent in a stripped install
+        return None
+    try:
+        number = (format_name if isinstance(format_name, int)
+                  else win32clipboard.RegisterClipboardFormat(format_name))
+        return bool(win32clipboard.IsClipboardFormatAvailable(number))
+    except Exception:  # noqa: BLE001 - pywintypes.error is not an OSError
+        return None
+
 
 #: `DROPEFFECT_COPY` and `DROPEFFECT_MOVE` from the Windows headers. They are
 #: flags rather than an enumeration, and some programs set more than one, so a
@@ -200,6 +236,11 @@ class Clipboard(QObject):
 
     def contents(self) -> tuple[list[str], bool]:
         """What is on the clipboard: the paths, and whether it was a cut."""
+        if available(CF_HDROP) is False:
+            # No paths, so nothing to read -- and for files from a Remote
+            # Desktop session, opening the data would be a question to a
+            # program that may be busy for minutes. See `available`.
+            return [], False
         board = QGuiApplication.clipboard()
         data = board.mimeData() if board is not None else None
         if data is None or not data.hasUrls():
@@ -214,6 +255,9 @@ class Clipboard(QObject):
 
     def has_files(self) -> bool:
         """Whether Paste has anything to do, without resolving any of it."""
+        hdrop, virtual = available(CF_HDROP), available(VIRTUAL_FILES_NAME)
+        if hdrop is not None and virtual is not None:
+            return hdrop or virtual
         board = QGuiApplication.clipboard()
         data = board.mimeData() if board is not None else None
         return bool(data is not None and (data.hasUrls() or data.hasFormat(VIRTUAL_FILES)))
@@ -224,6 +268,9 @@ class Clipboard(QObject):
         Asked only when there are no paths: a program that offers both is
         pasted from the paths, through the queue, like any other copy.
         """
+        hdrop, virtual = available(CF_HDROP), available(VIRTUAL_FILES_NAME)
+        if hdrop is not None and virtual is not None:
+            return virtual and not hdrop
         board = QGuiApplication.clipboard()
         data = board.mimeData() if board is not None else None
         return bool(data is not None and not data.hasUrls()

@@ -3694,10 +3694,10 @@ class MainWindow(QMainWindow):
             for pane in self._panes:
                 pane.set_live(not minimised)
                 if not minimised:
-                    pane.check_now()
+                    pane.check_soon()
         elif event.type() == QEvent.ActivationChange and self.isActiveWindow():
             for pane in self._panes:
-                pane.check_now()
+                pane.check_soon()
             if self._taskbar_failed:
                 # Seen: the red on the taskbar button has done its job.
                 self._taskbar_failed = False

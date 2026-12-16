@@ -956,6 +956,18 @@ bubble to the pane: `QAbstractItemView` answers a printable key with its own
   goes to a third worker per volume (`LONG_SUFFIX`); anything added that
   holds a worker for minutes belongs there or in the queue, never in the
   main lane.
+- **A request that waited is not a worker that hung.** Since 0.66 the worker
+  sends `Status.STARTED` (swallowed by the pool, never seen by a caller) as
+  it begins each request, and the watchdog kills only for a *running*
+  request that went quiet, or a worker with requests waiting, none running
+  and nothing said for `IDLE_GRACE`. A request that expires while still
+  queued is answered TIMEOUT with `Reply.waited`, withdrawn at the worker,
+  and kept in `pending` as answered so a late start is still watched and a
+  late reply swallowed. Callers read `waited` as busy, never as the share
+  going away -- no stale rows, no red dot. The shell host does not announce
+  and keeps the old rule. A new process entry point that does not send
+  STARTED must be marked `announces=False`, or every request on it reads as
+  waiting.
 - **Small files over a share go several at a time, and only the bytes are
   concurrent.** Since 0.64 `ops._SmallFiles` runs `_write` for files under
   `PARALLEL_BELOW` on `Job.lanes` threads when either end is not local.

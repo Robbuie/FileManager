@@ -166,7 +166,12 @@ class ShareHealth(QObject):
         reading = self._readings.setdefault(key, Reading())
         if reply.status is Status.CANCELLED:
             return
-        if reply.status in (Status.OK, Status.DENIED):
+        if reply.waited:
+            # 0.66: never started, because the share's worker was busy --
+            # with a listing, a walk, a check. The share is there and slow
+            # to get to, which is what amber says; red would be a lie.
+            reading.history.append((time.monotonic() - started) * 1000.0)
+        elif reply.status in (Status.OK, Status.DENIED):
             # A refusal is still an answer: the share is there and quick to
             # say no, which is what this is measuring.
             reading.history.append((time.monotonic() - started) * 1000.0)

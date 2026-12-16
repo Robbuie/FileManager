@@ -5,6 +5,38 @@ change gets an entry and a version bump.
 
 ## [Unreleased]
 
+## [0.66.0]
+
+### Fixed
+- **A folder no longer goes "not reachable" in the middle of a copy.** Each
+  share, and the local disks together, are served by a background process
+  that does one thing at a time, and anything that waited too long in its
+  queue was taken as proof the process had hung. A check of the folder on
+  screen, or the share health dot's five-second ping, that waited behind a
+  slow listing or a busy server killed the process that was doing the
+  work -- and three of those in a minute marked the whole volume
+  unreachable. Now the process says when it starts each request. One that
+  waited too long is answered as "busy" and withdrawn, and the process is
+  restarted only when the request it is actually running goes quiet, or it
+  is not taking anything off its queue at all.
+  - A background check that waited no longer draws the rows as out of date.
+  - A listing somebody asked for that waited says the volume is busy with
+    earlier work, rather than that it stopped responding.
+  - The health dot reads a wait as slow (amber), not down (red).
+- **Clicking back into the window no longer forces a check past its
+  back-off.** After a check fails, the next one waits longer each time;
+  returning to the window used to cancel that and ask again at once.
+- **The window should no longer freeze during a paste from a Remote Desktop
+  session.** Working out whether Paste has anything to do, and reading the
+  clipboard whenever it changed, asked the program holding the copied files
+  -- for an RDP copy, Remote Desktop's clipboard helper, which is busy
+  sending the file during a paste. Both now ask Windows' own list of
+  clipboard formats, which needs nothing from that program, and the
+  clipboard's contents are only read when it holds paths.
+  Not checked here: any of this in the running window -- a copy onto a share
+  with the folder open, a slow share with the health dot on, and an RDP
+  paste while clicking around the window.
+
 ## [0.65.1]
 
 ### Changed

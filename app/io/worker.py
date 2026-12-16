@@ -150,6 +150,11 @@ def run(inbox: Any, outbox: Any, control: Any) -> None:
             cancelled.discard(request.id)
             outbox.put(Reply(request.id, Status.CANCELLED))
             continue
+        # 0.66: tell the pool this one is running. Until this arrives the
+        # pool counts the request as waiting, and a request that waits too
+        # long is answered as such rather than taken as proof this process
+        # is stuck.
+        outbox.put(Reply(request.id, Status.STARTED))
         try:
             _handle(request, outbox, control, cancelled)
         except Exception as exc:  # noqa: BLE001 - see the docstring

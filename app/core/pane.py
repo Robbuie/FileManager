@@ -700,6 +700,19 @@ class Pane(QObject):
         self.current.check_after = 0.0
         self.check()
 
+    def check_soon(self) -> None:
+        """`check_now`, unless the last check failed (0.66).
+
+        For the window getting the focus back, which happens every time
+        somebody clicks into it. A failure's back-off is there because the
+        share or the worker is struggling -- most often mid-copy -- and a
+        click into the window used to cancel the back-off and ask again at
+        once, as often as somebody clicked.
+        """
+        if self.current.check_failures == 0:
+            self.current.check_after = 0.0
+        self.check()
+
     def check(self, now: float | None = None) -> bool:
         """List the folder on screen again if it is due, and say whether it was.
 
@@ -1749,7 +1762,10 @@ class Pane(QObject):
         # A share that has stopped answering, as opposed to a folder that said
         # no. Local disks keep the old behaviour: a local disk that times out
         # has not gone anywhere, and its rows are not "what was there then".
+        # 0.66: a listing that never started because the worker was busy is
+        # not the share going away, and must not draw the rows as old.
         unreachable = (reply.status in (Status.GONE, Status.TIMEOUT)
+                       and not reply.waited
                        and not tab.flat and _on_a_share(tab.path))
         if quiet:
             # Nobody asked, so nobody is told about an ordinary failure. The
@@ -1939,6 +1955,8 @@ def _explain(reply: Reply) -> str:
     """
     if reply.status is Status.GONE:
         return "not reachable — the volume or folder is gone. Retry to reconnect."
+    if reply.status is Status.TIMEOUT and reply.waited:
+        return "busy with earlier work on this volume — Retry when it has finished."
     if reply.status is Status.TIMEOUT:
         return "stopped responding — the worker was restarted. Retry to try again."
     if reply.status is Status.DENIED:

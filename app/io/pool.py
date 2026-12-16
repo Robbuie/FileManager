@@ -9,9 +9,12 @@ things that only make sense together:
     second worker, its side lane, for the slow decorations of a listing
     (`SIDE_OPS`), so they never stand in front of the listing itself.
   * **The watchdog.** A worker cannot enforce its own deadline against a call
-    that never returns, so the parent times requests instead. A request whose
-    deadline passes is not a late request, it is evidence the process is stuck,
-    and the process is killed.
+    that never returns, so the parent times requests instead. A *running*
+    request whose deadline passes is not a late request, it is evidence the
+    process is stuck, and the process is killed. A request still *waiting*
+    behind another is not evidence of anything (0.66): it is answered as a
+    timeout that waited, withdrawn at the worker, and the process is left
+    alone -- see `_watch`.
   * **Settling what was outstanding.** Whatever restarts a worker also has to
     answer every request that was in flight on it. A reply that never comes is
     how a tab waits forever, so the pool fails them itself: TIMEOUT for the one
@@ -48,6 +51,13 @@ WATCHDOG_INTERVAL = 0.25
 
 #: Grace between asking a worker to stop and killing it outright.
 KILL_GRACE = 1.0
+
+#: 0.66: how long a worker may say nothing at all, while it has requests
+#: waiting and none running, before the silence counts against it. A worker
+#: between requests takes the next one off its queue at once and says so, so
+#: anything past this is a process that is not reading its queue -- wedged,
+#: or never started -- and is killed the way a stuck request is.
+IDLE_GRACE = 2.0
 
 #: How long a reader thread waits on its queue before checking whether the
 #: worker it belongs to is still meant to exist.
@@ -136,6 +146,12 @@ class _Pending:
     handler: ReplyHandler
     deadline: float
     cancelled: bool = False
+    #: 0.66: the worker has said it began this request.
+    started: bool = False
+    #: 0.66: the caller already has its answer -- a timeout that waited -- and
+    #: the request stays here only until the worker has let go of it, so that
+    #: a late start is still watched and a late reply is swallowed.
+    answered: bool = False
 
 
 @dataclass
@@ -148,6 +164,15 @@ class _Worker:
     pending: dict[int, _Pending] = field(default_factory=dict)
     reader: threading.Thread | None = None
     alive: bool = True
+    #: 0.66: whether this process says STARTED. The volume workers do; the
+    #: shell host does not, and keeps the old rule that any expired request
+    #: means a stuck process.
+    announces: bool = True
+    #: 0.66: the request the worker last said it began, until its last reply.
+    running: int | None = None
+    #: 0.66: when anything was last heard from this process, or when it was
+    #: started.
+    heard: float = 0.0
 
 
 class WorkerPool:
@@ -339,7 +364,8 @@ class WorkerPool:
         )
         process.start()
         target = _Worker(key=key, inbox=inbox, outbox=outbox,
-                         control=control, process=process)
+                         control=control, process=process,
+                         announces=key != MENU_HOST, heard=time.monotonic())
         target.reader = threading.Thread(
             target=self._read, args=(target,),
             name=f"fm-io-reader {key}", daemon=True,
@@ -368,13 +394,26 @@ class WorkerPool:
 
     def _dispatch(self, target: _Worker, reply: Reply) -> None:
         with self._lock:
+            now = time.monotonic()
+            target.heard = now
+            if reply.status is Status.STARTED:
+                target.running = reply.id
+                pending = target.pending.get(reply.id)
+                if pending is not None:
+                    pending.started = True
+                    pending.deadline = now + pending.request.timeout
+                return  # the pool's business, never the caller's
             pending = target.pending.get(reply.id)
+            if reply.status is not Status.PARTIAL and target.running == reply.id:
+                target.running = None
             if pending is None:
                 return  # already settled: a late batch after a restart or cancel
             if reply.status is Status.PARTIAL:
-                pending.deadline = time.monotonic() + pending.request.timeout
+                pending.deadline = now + pending.request.timeout
             else:
                 target.pending.pop(reply.id, None)
+            if pending.answered:
+                return  # the caller was told it waited; this is the worker letting go
         pending.handler(reply)
 
     def _watch(self) -> None:
@@ -382,19 +421,61 @@ class WorkerPool:
             time.sleep(WATCHDOG_INTERVAL)
             now = time.monotonic()
             casualties: list[tuple[_Worker, set[int]]] = []
+            waited: list[_Pending] = []
             with self._lock:
                 for target in list(self._workers.values()):
                     if not target.alive:
                         continue
-                    expired = {
-                        p.request.id for p in target.pending.values()
-                        if p.deadline <= now
-                    }
+                    expired, late = self._expired(target, now)
+                    waited.extend(late)
                     died = target.process is not None and not target.process.is_alive()
                     if expired or (died and target.pending):
                         casualties.append((target, expired))
+            for pending in waited:
+                pending.handler(Reply(
+                    pending.request.id, Status.TIMEOUT, waited=True,
+                    message=(f"did not start within {pending.request.timeout:g}s: "
+                             "the volume was busy with earlier work")))
             for target, expired in casualties:
                 self._restart(target, expired=expired)
+
+    def _expired(self, target: _Worker, now: float) -> tuple[set[int], list[_Pending]]:
+        """Which requests prove this worker stuck, and which only waited.
+
+        Until 0.66 every expired request proved it, and a deadline runs from
+        submission -- so a check of the folder on screen, or a five-second
+        health ping, queued behind a listing or a walk that was making
+        progress expired, and the watchdog killed a worker that was working.
+        Three of those in a minute marked the volume unreachable, which is
+        the folder vanishing in the middle of a copy. A request that has not
+        started says nothing about the process unless the process is also not
+        doing anything else, and the worker says when it starts one.
+
+        Called with the lock held. Requests that only waited are marked
+        answered, withdrawn at the worker, and returned for the caller to be
+        told outside the lock.
+        """
+        expired: set[int] = set()
+        late: list[_Pending] = []
+        idle = target.running is None and now - target.heard >= IDLE_GRACE
+        for p in target.pending.values():
+            if p.deadline > now:
+                continue
+            if not target.announces or p.started or idle:
+                expired.add(p.request.id)
+                continue
+            # Waiting behind something the worker is still doing. Give the
+            # worker as long again to reach it and let go; a start in the
+            # meantime makes it an ordinary running request.
+            p.deadline = now + p.request.timeout
+            if not p.answered:
+                p.answered = True
+                late.append(p)
+                try:
+                    target.control.put(("cancel", p.request.id))
+                except (ValueError, OSError):
+                    pass
+        return expired, late
 
     def _restart(self, target: _Worker, *, expired: set[int]) -> None:
         """Kill a worker, answer everything it owed, and let the next request
@@ -421,6 +502,8 @@ class WorkerPool:
             f"{target.key} is not recovering and is marked unreachable"
         )
         for request_id, pending in outstanding.items():
+            if pending.answered:
+                continue  # told already, when it was given up on
             status = Status.TIMEOUT if request_id in expired else Status.GONE
             pending.handler(Reply(request_id, status, message=note))
 
