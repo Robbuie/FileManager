@@ -34,7 +34,7 @@ def render(path: str, out: str, *, theme: str, accent: str, density: str,
            viewer: str = "", cell: int = 128, commands: bool = False,
            stale: bool = False, options: str = "", peek: str = "",
            settings: dict | None = None, quick: str = "", typed: str = "",
-           edit: str = "") -> str:
+           edit: str = "", tab_drag: bool = False) -> str:
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
@@ -292,6 +292,23 @@ def render(path: str, out: str, *, theme: str, accent: str, density: str,
         return out
 
     popup = None
+    if tab_drag:
+        # 0.65.1: the left pane's current tab held over the right pane's
+        # strip, between its tabs, so the card, the lit pane and the bar are
+        # all in one picture. The window is told what the strip would tell it.
+        from PySide6.QtCore import QPoint
+
+        window.show()  # the target has to be visible to be one
+        QApplication.processEvents()
+        right = window._widgets[1]  # noqa: SLF001
+        strip = right._tabs  # noqa: SLF001
+        first = strip.tabRect(0)
+        where = strip.mapToGlobal(QPoint(first.right(), first.center().y()))
+        left = window._widgets[0]  # noqa: SLF001
+        window._on_tab_dragging(left, left._tabs.currentIndex(), where, False)  # noqa: SLF001
+        popup = window._tab_ghost  # noqa: SLF001
+        QTimer.singleShot(300, app.quit)
+        app.exec()
     if menu:
         popup = _show_menu(window)
         QTimer.singleShot(400, app.quit)
@@ -785,6 +802,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--flat", default="", choices=["", "column", "groups"],
                         help="put the left pane in flat view, laid out this way, "
                              "with an invented tree of PLC files")
+    parser.add_argument("--tab-drag", action="store_true",
+                        help="a tab from the left pane held over the right one")
     parser.add_argument("--stale", action="store_true",
                         help="show the left pane as it looks when its share "
                              "has stopped answering")
@@ -811,7 +830,8 @@ def main(argv: list[str] | None = None) -> int:
                      pane_preview=args.preview_pane, viewer=args.viewer, flat=args.flat,
                      cell=args.cell, backdrop=args.backdrop, stale=args.stale,
                      options=args.options, peek=args.peek, settings=settings,
-                     quick=args.quick, typed=args.typed, edit=args.edit))
+                     quick=args.quick, typed=args.typed, edit=args.edit,
+                     tab_drag=args.tab_drag))
         return 0
 
     from app.theme.tokens import THEMES

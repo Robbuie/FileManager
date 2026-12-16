@@ -59,6 +59,7 @@ from app.ui.palette import CommandPalette
 from app.ui.titlebar import TitleBar
 from app.ui.pane import PaneWidget
 from app.ui.rail import NavigationRail
+from app.ui.tabdrag import TabGhost
 from app.ui.pill import TransferPill
 from app.ui.transfers import ConflictDialog, HistoryDialog, QueueDialog, TransferPrompt
 from app.ui.viewer import Viewer
@@ -241,6 +242,8 @@ class MainWindow(QMainWindow):
                               self._accent_rgb, config.get("look.font"),
                               config.get("look.corners"))
         self._tokens = tokens
+        #: 0.65.1: the card a tab carries while dragged out of its strip.
+        self._tab_ghost: TabGhost | None = None
         self._pane_tokens = [tokens, self._right_tokens(tokens)]
         for widget, own in zip(self._widgets, self._pane_tokens):
             widget.apply_tokens(own)
@@ -3369,18 +3372,49 @@ class MainWindow(QMainWindow):
 
     def _on_tab_dragging(self, source, index: int, where, copy: bool) -> None:
         """A tab held outside its strip: say on the other pane what letting go
-        there would do. Nothing moves until the release."""
-        target = self._tab_target(source, where) if index >= 0 else None
-        for widget in self._widgets:
-            if widget is not target:
+        there would do. Nothing moves until the release.
+
+        0.65.1: and show it. A card follows the pointer naming the tab and
+        what letting go would do -- including nothing, when the pointer is
+        over neither pane -- and the pane that would take it is lit, with a
+        bar in its strip where the tab would land. Before this the tab seemed
+        to disappear once the pointer left the strip.
+        """
+        if index < 0:
+            for widget in self._widgets:
                 widget.show_tab_drop("")
-        if target is None:
+            if self._tab_ghost is not None:
+                self._tab_ghost.hide()
             return
+        target = self._tab_target(source, where)
         pane = self._panes[self._widgets.index(source)]
         state = pane.tab_state(index)
         name = paths.leaf(state["path"]) if state else "tab"
-        verb = "copy" if copy or len(pane.tabs) <= 1 else "move"
-        target.show_tab_drop(f"{verb} the {name} tab here")
+        last = len(pane.tabs) <= 1
+        verb = "copy" if copy or last else "move"
+        full = target is not None and \
+            len(self._panes[self._widgets.index(target)].tabs) >= MAX_TABS
+        for widget in self._widgets:
+            if widget is not target or full:
+                widget.show_tab_drop("")
+        if target is None:
+            action, live = "Not over a pane: letting go does nothing", False
+        elif full:
+            action, live = "That pane has as many tabs as it can hold", False
+        else:
+            target.show_tab_drop(f"{verb} the {name} tab here", where)
+            if last:
+                action = "Copy here: the last tab in a pane stays"
+            elif copy:
+                action = "Copy here"
+            else:
+                action = "Move here; hold Ctrl to copy"
+            live = True
+        if self._tab_ghost is None:
+            self._tab_ghost = TabGhost(self)
+        self._tab_ghost.apply_tokens(self._tokens)
+        self._tab_ghost.show_at(where, name or "tab", action, live,
+                                source.tab_icon)
 
     def _on_tab_dropped(self, source, index: int, where, copy: bool) -> None:
         """A tab let go over the other pane: it goes there, at the place in
@@ -3394,6 +3428,8 @@ class MainWindow(QMainWindow):
         target = self._tab_target(source, where)
         for widget in self._widgets:
             widget.show_tab_drop("")
+        if self._tab_ghost is not None:
+            self._tab_ghost.hide()
         if target is not None:
             self._send_tab(source, index, target, target.tab_drop_index(where), copy)
 

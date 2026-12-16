@@ -63,6 +63,7 @@ from app.ui.header import FolderHeader
 from app.ui.preview import PANE_TEXT_BYTES, PreviewPanel
 from app.ui.rows import RowDelegate
 from app.ui.scrollmap import MapScrollBar
+from app.ui.tabdrag import BAR, TabDropOverlay
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -633,6 +634,10 @@ class PaneWidget(QFrame):
         #: the other pane rather than along this strip.
         self._tab_press: QPoint | None = None
         self._tab_out = False
+        #: 0.65.1: the pane lit while a tab from the other one is held over
+        #: it. Made on first use; the tokens are kept for it until then.
+        self._tab_overlay: TabDropOverlay | None = None
+        self._overlay_tokens: dict[str, str] | None = None
         self._tabs.currentChanged.connect(self._pane.select_tab)
         self._tabs.currentChanged.connect(lambda _i: self._show_close_buttons())
         self._tabs.tabCloseRequested.connect(self._pane.close_tab)
@@ -1174,6 +1179,9 @@ class PaneWidget(QFrame):
         self._folder_header.apply_tokens(tokens)
         self._grid.apply_tokens(tokens)
         self._preview.apply_tokens(tokens)
+        self._overlay_tokens = tokens
+        if self._tab_overlay is not None:
+            self._tab_overlay.apply_tokens(tokens)
         self._view.viewport().update()
 
     def set_own_accent(self, tokens: dict | None) -> None:
@@ -3740,10 +3748,50 @@ class PaneWidget(QFrame):
         middle = self._tabs.tabRect(index).center().x()
         return index + 1 if point.x() > middle else index
 
-    def show_tab_drop(self, note: str) -> None:
+    def show_tab_drop(self, note: str, where: QPoint | None = None) -> None:
         """0.64: the sentence in front of the status line while a tab from the
-        other pane is held over this one; empty clears it."""
+        other pane is held over this one; empty clears it.
+
+        0.65.1: and the pane itself lit, with a bar in the strip where the
+        tab would land if let go at `where` on screen -- the same answer
+        `tab_drop_index` gives the drop, so the bar cannot point somewhere
+        the tab will not go.
+        """
         self._show_drop(-1, note)
+        if not note:
+            if self._tab_overlay is not None:
+                self._tab_overlay.clear()
+            return
+        if self._tab_overlay is None:
+            self._tab_overlay = TabDropOverlay(self)
+            if self._overlay_tokens is not None:
+                self._tab_overlay.apply_tokens(self._overlay_tokens)
+        self._tab_overlay.show_bar(
+            self._tab_bar_rect(where) if where is not None else None)
+
+    def _tab_bar_rect(self, where: QPoint) -> QRect | None:
+        """The insertion bar for a tab let go at `where`, in this widget's
+        coordinates: before the tab it would precede, or after the last."""
+        count = self._tabs.count()
+        if count == 0 or not self._tabs.isVisible():
+            return None
+        at = self.tab_drop_index(where)
+        if at is None:
+            at = count
+        if at < count:
+            edge = self._tabs.tabRect(at).left()
+        else:
+            edge = self._tabs.tabRect(count - 1).right() + 1
+        edge = max(0, min(edge, self._tabs.width()))
+        top = self._tabs.mapTo(self, QPoint(edge, 0))
+        return QRect(top.x() - BAR // 2, top.y() + 3, BAR,
+                     max(4, self._tabs.height() - 6))
+
+    @property
+    def tab_icon(self):
+        """The picture the strip gives every tab, for the card a dragged one
+        carries. None before the first tokens arrive."""
+        return getattr(self, "_tab_icon", None)
 
     def _on_drag_event(self, viewport, event) -> bool:
         """A drag over one of the two views: say where it would land, refuse

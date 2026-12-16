@@ -65,6 +65,7 @@ python tools/preview.py --viewer image --out viewer.png   # also text, hex
 python tools/preview.py --commands --out commands.png    # the commands editor
 python tools/preview.py --stale --out stale.png          # a share that stopped answering
 python tools/preview.py --type pump --out filter.png     # typing in the listing filters it
+python tools/preview.py --tabs 3 --tab-drag --out drag.png  # a tab held over the other pane
 python tools/diagnose_network.py        # where Windows keeps a network location
 
 python packaging/build.py               # dist/: the folder, the setup exe, latest.json

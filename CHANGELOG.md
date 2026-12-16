@@ -5,6 +5,20 @@ change gets an entry and a version bump.
 
 ## [Unreleased]
 
+## [0.65.1]
+
+### Changed
+- **A tab dragged towards the other pane can be seen on the way.** Once the
+  pointer left the strip the tab used to seem to vanish, and the only sign of
+  what would happen was a sentence at the bottom of the other pane. Now a
+  small card follows the pointer with the tab's name and what letting go
+  would do: move here, copy here (with Ctrl, or for the last tab in a pane),
+  or nothing, when the pointer is over neither pane. The pane that would
+  take the tab is outlined in the accent, and a bar in its tab strip shows
+  where the tab would land.
+  Not checked here: the card following the pointer in the running window,
+  and the bar while dragging across the other strip.
+
 ## [0.65.0]
 
 ### Added
