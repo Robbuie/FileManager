@@ -191,3 +191,35 @@ def test_no_paths_on_the_clipboard_means_the_data_is_never_opened(monkeypatch):
     assert made.has_files() is True
     assert made.has_virtual() is True
     assert asked == [], "Remote Desktop's helper would have been asked"
+
+
+
+def test_an_empty_windows_list_is_not_believed(monkeypatch):
+    """The release runner: no interactive desktop, so Windows' list of formats
+    says nothing while Qt holds what was just set. A no from Windows must fall
+    back to Qt, or a copy made here reads back as nothing."""
+    pytest.importorskip("PySide6")
+    from types import SimpleNamespace
+
+    from app.core import clipboard as module
+    from PySide6.QtCore import QMimeData, QUrl
+
+    class Board:
+        dataChanged = SimpleNamespace(connect=lambda handler: None)
+
+        def __init__(self):
+            self.data = QMimeData()
+            self.data.setUrls([QUrl.fromLocalFile("C:\\Jobs\\one.txt")])
+
+        def mimeData(self):  # noqa: N802 - Qt naming
+            return self.data
+
+    board = Board()
+    monkeypatch.setattr(module, "QGuiApplication",
+                        SimpleNamespace(clipboard=lambda: board))
+    monkeypatch.setattr(module, "available", lambda name: False)
+    made = module.Clipboard()
+    found, _cut = made.contents()
+    assert [item.lower() for item in found] == ["c:\\jobs\\one.txt"]
+    assert made.has_files() is True
+    assert made.has_virtual() is False

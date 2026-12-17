@@ -85,6 +85,11 @@ def available(format_name: str | int) -> bool | None:
 
     None where it cannot be asked this way (off Windows, no pywin32): the
     caller falls back to Qt, which is what the tests exercise.
+
+    Only ever trusted when it says *yes, there are remote files* -- see
+    `_remote_only`. A no is not believed: on the release runner, which has no
+    interactive desktop, Windows' list stayed empty while Qt still held what
+    had just been set, and 0.66.0's first build failed on exactly that.
     """
     if sys.platform != "win32":
         return None
@@ -98,6 +103,17 @@ def available(format_name: str | int) -> bool | None:
         return bool(win32clipboard.IsClipboardFormatAvailable(number))
     except Exception:  # noqa: BLE001 - pywintypes.error is not an OSError
         return None
+
+
+def _remote_only() -> bool:
+    """Files with no paths behind them are on the clipboard, and no paths are.
+
+    The one case in which opening the clipboard's data is a question to a
+    program that may be busy for minutes. Decided from positive evidence
+    only: anything else -- Windows cannot be asked, or its list says nothing
+    at all -- goes to Qt as it did before 0.66.
+    """
+    return available(VIRTUAL_FILES_NAME) is True and available(CF_HDROP) is False
 
 
 #: `DROPEFFECT_COPY` and `DROPEFFECT_MOVE` from the Windows headers. They are
@@ -236,10 +252,9 @@ class Clipboard(QObject):
 
     def contents(self) -> tuple[list[str], bool]:
         """What is on the clipboard: the paths, and whether it was a cut."""
-        if available(CF_HDROP) is False:
-            # No paths, so nothing to read -- and for files from a Remote
-            # Desktop session, opening the data would be a question to a
-            # program that may be busy for minutes. See `available`.
+        if _remote_only():
+            # No paths, so nothing to read -- and opening the data would be
+            # a question to Remote Desktop's helper. See `available`.
             return [], False
         board = QGuiApplication.clipboard()
         data = board.mimeData() if board is not None else None
@@ -255,9 +270,8 @@ class Clipboard(QObject):
 
     def has_files(self) -> bool:
         """Whether Paste has anything to do, without resolving any of it."""
-        hdrop, virtual = available(CF_HDROP), available(VIRTUAL_FILES_NAME)
-        if hdrop is not None and virtual is not None:
-            return hdrop or virtual
+        if _remote_only():
+            return True
         board = QGuiApplication.clipboard()
         data = board.mimeData() if board is not None else None
         return bool(data is not None and (data.hasUrls() or data.hasFormat(VIRTUAL_FILES)))
@@ -268,9 +282,8 @@ class Clipboard(QObject):
         Asked only when there are no paths: a program that offers both is
         pasted from the paths, through the queue, like any other copy.
         """
-        hdrop, virtual = available(CF_HDROP), available(VIRTUAL_FILES_NAME)
-        if hdrop is not None and virtual is not None:
-            return virtual and not hdrop
+        if _remote_only():
+            return True
         board = QGuiApplication.clipboard()
         data = board.mimeData() if board is not None else None
         return bool(data is not None and not data.hasUrls()
