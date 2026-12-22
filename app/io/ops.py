@@ -222,6 +222,17 @@ def run(inbox: Any, outbox: Any, history_path: str = "") -> None:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (ValueError, OSError):
         pass
+    # 0.66.1: and end with the window's process even when it was ended rather
+    # than exiting -- End task, a crash, a window frozen until it was killed.
+    # The workers have done this since 0.56.5; this process was left out, so
+    # a force-close left one `FileManager.exe` behind, holding files in the
+    # install folder and, when a copy was running, still copying with nothing
+    # on screen to show it or stop it. Ending it mid-copy is what closing the
+    # window already does (see `TransferQueue.shutdown`), so nothing new is
+    # lost.
+    from app.io.orphans import follow_parent
+
+    follow_parent()
     # 0.41: temp copies of archive members from earlier sessions. Here because
     # this process starts once per session, off the window's thread, and a
     # few stale folders in %TEMP% are not worth a thread of their own.

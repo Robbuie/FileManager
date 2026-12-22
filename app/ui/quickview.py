@@ -163,7 +163,7 @@ class QuickView(QFrame):
 
     def apply_tokens(self, tokens: dict[str, str]) -> None:
         # No literal colour as a fallback; see `app/ui/viewer.py`.
-        self._image.set_backdrop(tokens.get("bg_0", ""))
+        self._image.set_backdrop(tokens.get("bg_0", ""), tokens.get("txt_0", ""))
         self._photo.apply_tokens(tokens)
         self._strip.set_colours(tokens.get("accent", ""), tokens.get("bg_1", ""))
         mono = tokens.get("mono", "monospace")

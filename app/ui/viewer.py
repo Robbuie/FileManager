@@ -23,7 +23,7 @@ reads as the wrong file opening.
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QKeySequence, QPainter, QPixmap
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPixmap, qAlpha, qGray
 from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
@@ -50,6 +50,15 @@ ZOOMS = (0.05, 0.08, 0.12, 0.17, 0.25, 0.33, 0.5, 0.67, 1.0,
 #: another.
 HEX_COLUMNS = 16
 
+#: How far apart two greys, out of 255, have to be before one can be made out
+#: on the other. For deciding what goes behind a see-through picture.
+LEGIBLE = 60
+
+#: Below this zoom a picture is averaged down rather than sampled. The painter's
+#: smoothing looks at four pixels for each one it draws, so past a half it steps
+#: over the rest, and a ruled line one pixel wide can be stepped over whole.
+AVERAGE_BELOW = 0.67
+
 
 class ImageView(QWidget):
     """A picture, centred, zoomable, and draggable once it does not fit.
@@ -74,18 +83,33 @@ class ImageView(QWidget):
         self._offset = QPoint(0, 0)
         self._drag: QPoint | None = None
         self._backdrop = QColor(0, 0, 0, 0)
+        #: The other end of the theme's greys, and whether the picture on
+        #: screen needs it behind it. See `needs_other_ground`.
+        self._contrast = QColor(0, 0, 0, 0)
+        self._on_contrast = False
+        #: The picture averaged down to the size last drawn, and that size.
+        self._small: tuple[QSize, QPixmap] | None = None
         self.setMouseTracking(True)
         # The keyboard belongs to the dialog: every key this widget would want
         # is one the dialog already handles, and two handlers for the arrows
         # would be one of them silently winning.
         self.setFocusPolicy(Qt.NoFocus)
 
-    def set_backdrop(self, colour: str) -> None:
+    def set_backdrop(self, colour: str, contrast: str) -> None:
         self._backdrop = QColor(colour)
+        self._contrast = QColor(contrast)
+        self._choose_ground()
         self.update()
+
+    def _choose_ground(self) -> None:
+        self._on_contrast = (
+            self._pixmap is not None and not self._pixmap.isNull()
+            and needs_other_ground(self._pixmap, self._backdrop, self._contrast))
 
     def set_picture(self, pixmap: QPixmap | None) -> None:
         self._pixmap = pixmap
+        self._small = None
+        self._choose_ground()
         self._offset = QPoint(0, 0)
         self._fitting = True
         self._apply_fit()
@@ -147,7 +171,26 @@ class ImageView(QWidget):
                               # a blur, and somebody at 400 per cent is asking
                               # exactly that question.
                               self._zoom <= 1.0)
-        painter.drawPixmap(self._target(), self._pixmap)
+        target = self._target()
+        if self._on_contrast:
+            painter.fillRect(target, self._contrast)
+        painter.drawPixmap(target, self._averaged(target.size()))
+
+    def _averaged(self, size: QSize) -> QPixmap:
+        """The picture to draw at this size: itself, or a copy averaged down.
+
+        Kept until the size changes, so dragging and repainting cost nothing
+        and only a zoom step or a resize pays for it.
+        """
+        assert self._pixmap is not None
+        if self._zoom >= AVERAGE_BELOW or size.isEmpty():
+            return self._pixmap
+        # In the screen's own pixels, or a scaled display gets a soft picture.
+        size = size * self.devicePixelRatioF()
+        if self._small is None or self._small[0] != size:
+            self._small = (size, self._pixmap.scaled(
+                size, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+        return self._small[1]
 
     def _target(self) -> QRect:
         assert self._pixmap is not None
@@ -313,7 +356,7 @@ class Viewer(Dialog):
         # only appears on the day the token set changes and looks like a
         # rendering fault rather than a missing key.
         self._tokens = dict(tokens)
-        self._image.set_backdrop(tokens.get("bg_0", ""))
+        self._image.set_backdrop(tokens.get("bg_0", ""), tokens.get("txt_0", ""))
         mono = tokens.get("mono", "monospace")
         for widget in (self._text, self._hex):
             font = widget.font()
@@ -449,11 +492,15 @@ class Viewer(Dialog):
         # key on one file, and a fifth of a second before anything happens is
         # the difference between a viewer and a lag.
         self._previews.ask(path, box=VIEWER_BOX, text_bytes=PREVIEW_TEXT_BYTES,
-                           delay_ms=0)
+                           delay_ms=0, page=self._page)
 
     def _on_ready(self, path: str, answer: Preview) -> None:
         if path != self.path:
             return          # an answer for a file the viewer has stepped off
+        if answer.pages > 1 and answer.page != self._page:
+            # The same file, asked about by the preview pane: always its first
+            # page, and not the one the viewer has been turned to.
+            return
         self._answer = answer
         self._pages = answer.pages
         from app.ui.preview import is_logix
@@ -542,6 +589,44 @@ class Viewer(Dialog):
             keys.append("PgUp PgDn  page")
         keys.append("Esc  close")
         self._keys.setText("   ".join(keys))
+
+
+def needs_other_ground(pixmap: QPixmap, backdrop: QColor,
+                       contrast: QColor) -> bool:
+    """Whether a see-through picture would be lost against the backdrop.
+
+    A logo or a line drawing on transparency is drawn on the window's own
+    ground, which is right until the ink is the ground's colour: a black
+    drawing on a dark theme, a white logo on a light one. So the visible part
+    is measured against both, and the other ground is used only when a real
+    share of the picture disappears on the usual one and less of it would on
+    the other.
+
+    Measured on a small copy. This is a question about the picture as a whole,
+    and asking every pixel of a photograph would cost more than drawing it.
+    """
+    if not pixmap.hasAlphaChannel():
+        return False
+    small = pixmap.toImage().scaled(
+        64, 64, Qt.IgnoreAspectRatio, Qt.SmoothTransformation
+    ).convertToFormat(QImage.Format_ARGB32)
+    here, there = qGray(backdrop.rgb()), qGray(contrast.rgb())
+    seen = lost_here = lost_there = 0
+    for y in range(small.height()):
+        for x in range(small.width()):
+            pixel = small.pixel(x, y)
+            alpha = qAlpha(pixel)
+            grey = qGray(pixel)
+            seen += alpha
+            if abs(grey - here) < LEGIBLE:
+                lost_here += alpha
+            if abs(grey - there) < LEGIBLE:
+                lost_there += alpha
+    # Solid all over, or as good as: there is nothing for a ground to show
+    # through.
+    if seen >= 0.98 * 255 * small.width() * small.height():
+        return False
+    return lost_here > seen / 4 and lost_here > lost_there
 
 
 def hex_dump(data: bytes, columns: int = HEX_COLUMNS) -> str:

@@ -5,6 +5,59 @@ change gets an entry and a version bump.
 
 ## [Unreleased]
 
+## [0.66.3]
+
+### Fixed
+- **The window no longer opens as a blank dark screen with the glass backdrop
+  on.** Glass (which is what Automatic picks on an ordinary Windows 11
+  desktop) and a maximised window did not work together: the window told
+  Windows its contents were a few pixels smaller than itself, and pictures
+  of it were then refused, leaving only the bare backdrop. A
+  maximised window's contents now fill it exactly. This also gives a
+  maximised window with the solid backdrop back the thin strip it was
+  losing around its edges.
+  Not checked here: the running window on Windows 11 -- starting maximised,
+  maximising and restoring, and on a second monitor, with the backdrop on
+  Automatic.
+
+## [0.66.2]
+
+### Fixed
+- **PDFs can be read in the dark themes.** A PDF page was drawn without its
+  paper, so it took the colour of the window behind it: black print on
+  near-black in the dark themes, on grey in the light ones. Pages are now
+  white everywhere they are shown -- the viewer, quick view, the preview pane
+  and the thumbnails.
+- **Page Up and Page Down in the viewer turn the page.** Only the number in
+  the footer changed; the page asked for was always the first. The same for
+  the frames of an animated GIF or WebP.
+- **Black drawings and logos on a transparent background show up in the dark
+  themes**, and white ones in the light themes, in the viewer and quick view.
+  A picture that would be lost against the window gets a contrasting ground
+  behind it; any other is drawn as before.
+
+### Changed
+- **PDF pages are drawn sharper.** They were drawn at 72 dots to the inch and
+  never larger, so small print was blurred and a page filled only part of a
+  large window. A page now fills the window, and zooming in shows more
+  detail.
+  Not checked here: any of this in the running window, or how long a large
+  drawing set takes to turn a page over a share.
+
+## [0.66.1]
+
+### Fixed
+- **Ending File Manager from Task Manager, or after it froze, no longer
+  leaves the copy queue running.** The background processes that read
+  folders have ended with the window since 0.56.5, however it ended; the one
+  that runs copies and moves did not. Closing the window normally was
+  always fine. A force-close left one `FileManager.exe` behind, holding
+  files in the install folder and, if a copy was running, still copying
+  with nothing on screen to show it or stop it. It now ends with the
+  window, the same way the others do.
+  Not checked here: End task on the running window, with and without a
+  copy in progress, then Task Manager's Details tab.
+
 ## [0.66.0]
 
 ### Fixed

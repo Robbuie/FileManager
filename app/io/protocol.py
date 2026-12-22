@@ -1008,6 +1008,10 @@ class Preview:
     #: Pages for a document, frames for an animation. 0 when there is one, so
     #: that "more than one" is a truthy test rather than a comparison.
     pages: int = 0
+    #: Which of them this is, from zero. Echoed from the request, because the
+    #: path alone does not tell a late answer about page one from the page the
+    #: viewer has since turned to.
+    page: int = 0
 
     # TEXT -----------------------------------------------------------------
     text: str = ""

@@ -1059,3 +1059,154 @@ def test_escape_sent_to_the_listing_reaches_the_filter(window):
     QApplication.sendEvent(
         widget._view, QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
     assert widget._filter.isHidden()
+
+
+# 0.66.2: pages turn, and what is see-through can still be read.
+
+
+def _pdf(path, pages=3):
+    """Page n is a black bar at height 10 * n, so the pages can be told apart."""
+    kids = " ".join(f"{3 + 2 * n} 0 R" for n in range(pages))
+    body = (f"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+            f"2 0 obj<</Type/Pages/Kids[{kids}]/Count {pages}>>endobj\n")
+    for n in range(pages):
+        ink = f"0 0 0 rg 0 {10 * n} 200 10 re f"
+        body += (f"{3 + 2 * n} 0 obj<</Type/Page/Parent 2 0 R"
+                 f"/MediaBox[0 0 200 100]/Contents {4 + 2 * n} 0 R>>endobj\n"
+                 f"{4 + 2 * n} 0 obj<</Length {len(ink)}>>stream\n{ink}\n"
+                 f"endstream endobj\n")
+    path.write_bytes((body + "trailer<</Root 1 0 R>>\n").encode())
+    return path
+
+
+def _drawn(answer):
+    from PySide6.QtGui import QImage
+
+    image = QImage()
+    assert image.loadFromData(answer.image, "PNG")
+    return image
+
+
+def test_a_pdf_page_is_white_and_is_the_page_asked_for(tmp_path):
+    from PySide6.QtGui import QColor
+
+    pdf = _pdf(tmp_path / "set.pdf")
+    for page in range(3):
+        answer = decode.preview(str(pdf), box=400, deadline=soon(),
+                                allow_shell=False, page=page)
+        if answer.form is not PreviewForm.IMAGE:
+            pytest.skip("this Qt has no PDF image plugin")
+        image = _drawn(answer)
+        assert (answer.page, answer.pages) == (page, 3)
+        assert image.width() == 400            # sharper than 72 dpi
+        assert not image.hasAlphaChannel()
+        assert image.pixelColor(200, 10) == QColor("white")
+        dark = [n for n in range(3)
+                if image.pixelColor(200, 199 - 20 * n - 10).lightness() < 50]
+        assert dark == [page]
+
+
+def test_an_animation_goes_to_the_frame_asked_for(tmp_path):
+    image_module = pytest.importorskip("PIL.Image")
+    frames = [image_module.new("RGB", (40, 40), c) for c in ("red", "lime", "blue")]
+    path = tmp_path / "spin.gif"
+    frames[0].save(path, save_all=True, append_images=frames[1:])
+    for page, name in enumerate(("red", "lime", "blue")):
+        answer = decode.preview(str(path), box=100, deadline=soon(),
+                                allow_shell=False, page=page)
+        colour = _drawn(answer).pixelColor(20, 20)
+        assert max(("red", "lime", "blue"), key=lambda c: {
+            "red": colour.red(), "lime": colour.green(),
+            "blue": colour.blue()}[c]) == name
+
+
+def test_each_page_is_its_own_request_and_its_own_cached_answer(previews):
+    asker, bridge = previews
+    asker.ask(r"C:\a.pdf", delay_ms=0)
+    bridge.answer(0, an_image())
+    asker.ask(r"C:\a.pdf", delay_ms=0, page=1)
+    assert [sent["args"]["page"] for sent in bridge.sent] == [0, 1]
+
+
+def test_page_down_in_the_viewer_asks_for_and_shows_the_next_page(window):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from app.core.previews import Previews
+    from app.ui.viewer import Viewer
+
+    bridge = FakeBridge()
+    viewer = Viewer(Previews(bridge, Config({})), window._tokens)
+
+    def page(n, width):
+        from PySide6.QtCore import QBuffer, QByteArray
+        from PySide6.QtGui import QImage
+
+        image = QImage(width, 10, QImage.Format_RGB32)
+        image.fill(0)
+        return Preview(form=PreviewForm.IMAGE, source="qt", width=width, height=10,
+                       shown=width, pages=3, page=n,
+                       image=decode._png(image, QBuffer, QByteArray))
+
+    viewer.show_file(r"C:\jobs", ["a.pdf"], 0)
+    bridge.answer(0, page(0, 11))
+    QTest.keyClick(viewer, Qt.Key_PageDown)
+    assert bridge.sent[-1]["args"]["page"] == 1
+    bridge.answer(1, page(1, 22))
+    assert viewer._image._pixmap.width() == 22
+    assert "page 2 of 3" in viewer._status.text()
+
+    # The preview pane asking about the same file must not turn it back.
+    viewer._on_ready(viewer.path, page(0, 11))
+    assert viewer._image._pixmap.width() == 22
+
+    QTest.keyClick(viewer, Qt.Key_PageUp)
+    assert viewer._image._pixmap.width() == 11
+    viewer.deleteLater()
+
+
+@pytest.mark.parametrize("ink, ground, other, wanted", [
+    ("black", "#101216", "#e7ebf2", True),
+    ("white", "#101216", "#e7ebf2", False),
+    ("white", "#ecedf1", "#14171c", True),
+    ("black", "#ecedf1", "#14171c", False),
+])
+def test_a_see_through_picture_gets_a_ground_it_shows_on(window, ink, ground,
+                                                         other, wanted):
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QPainter, QPixmap
+
+    from app.ui.viewer import needs_other_ground
+
+    del window          # only for the application a pixmap needs
+    picture = QPixmap(200, 100)
+    picture.fill(Qt.transparent)
+    painter = QPainter(picture)
+    painter.fillRect(20, 20, 100, 6, QColor(ink))
+    painter.end()
+    assert needs_other_ground(picture, QColor(ground), QColor(other)) is wanted
+    picture.fill(QColor(ink))
+    assert not needs_other_ground(picture, QColor(ground), QColor(other))
+
+
+def test_a_ruled_line_survives_a_page_being_shrunk_to_fit(window):
+    from PySide6.QtGui import QColor, QPainter, QPixmap
+
+    from app.ui.viewer import ImageView
+
+    page = QPixmap(1800, 1800)
+    page.fill(QColor("white"))
+    painter = QPainter(page)
+    for x in range(100, 1800, 101):
+        painter.fillRect(x, 0, 1, 1800, QColor("black"))
+    painter.end()
+    view = ImageView(window)
+    view.set_backdrop("#101216", "#e7ebf2")
+    view.resize(300, 300)
+    view.set_picture(page)
+    row = view.grab().toImage()
+    ratio = row.width() / 300
+    for x in range(100, 1800, 101):
+        at = int(x / 6 * ratio)
+        assert min(row.pixelColor(max(0, min(row.width() - 1, at + d)), 150).lightness()
+                   for d in (-1, 0, 1)) < 250, x

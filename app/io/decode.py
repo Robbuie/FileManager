@@ -67,6 +67,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
@@ -104,6 +105,11 @@ MAX_DECODE_BYTES = 320 * 1024 * 1024
 #: at a time: one 200 MB frame is a decision somebody made by opening it, and
 #: ninety of them is a decision somebody made by pressing a view key.
 MAX_THUMBNAIL_BYTES = 96 * 1024 * 1024
+
+#: How much larger than its nominal size a PDF page may be drawn. Three times
+#: 72 dots to the inch is 216, sharp enough to fill a large window and to zoom
+#: into, at under half of what a page costs drawn at the viewer's full box.
+PDF_ENLARGE = 3.0
 
 #: Families whose name already promises a picture, and which therefore end in
 #: a sentence rather than in the hex view when every decoder has failed. The
@@ -211,6 +217,8 @@ def preview(path: str, *, box: int, deadline: float,
             del exc
             continue
         if answer is not None:
+            if page and answer.form is PreviewForm.IMAGE:
+                answer = replace(answer, page=page)
             if details and text_bytes > 0 and answer.form is PreviewForm.IMAGE \
                     and answer.source in ("qt", "raw", "heif"):
                 # 0.54: what the photograph says about itself, beside it. Not
@@ -223,8 +231,6 @@ def preview(path: str, *, box: int, deadline: float,
                 except Exception:  # noqa: BLE001 - details are a bonus, never a failure
                     found = None
                 if found:
-                    from dataclasses import replace
-
                     answer = replace(answer, details=found)
             return answer
     return Preview(form=PreviewForm.NONE, size=size, note=_nothing(family))
@@ -482,27 +488,37 @@ def _render(source_data: Any, size: int, box: int, *, source: str,
     reader.setAutoTransform(False)
     if not reader.canRead():
         return None
+    is_pdf = bytes(reader.format()) == b"pdf"
     count = reader.imageCount()
-    pages = count if (count > 1 and (reader.supportsAnimation()
-                                     or bytes(reader.format()) == b"pdf")) else 0
+    pages = count if (count > 1 and (reader.supportsAnimation() or is_pdf)) else 0
     # Before `size()`, because the pages of a PDF are not all the same shape and
-    # the dimensions reported are the current page's. A jump that fails leaves
-    # the reader on the page it was on, which is the right outcome: the caller
-    # gets page one rather than nothing.
+    # the dimensions reported are the current page's. The animation readers
+    # cannot jump, only read on from where they are, so for those the frames
+    # before the one wanted are read and dropped.
     if page > 0 and pages > 1:
-        reader.jumpToImage(min(page, pages - 1))
+        wanted = min(page, pages - 1)
+        if not reader.jumpToImage(wanted):
+            for _ in range(wanted):
+                if reader.read().isNull():
+                    break
     natural = reader.size()
     width, height = max(0, natural.width()), max(0, natural.height())
 
     longest = max(width, height)
-    if longest > box > 0 and width > 0 and height > 0:
-        scale = box / longest
+    # A PDF page is drawn larger than its nominal size where the box allows. Its
+    # natural size is in points, so a letter page is 612 by 792 -- 72 dots to
+    # the inch, at which small print is a smudge -- and unlike a photograph
+    # there is more detail to be had by asking for it.
+    if (longest > box > 0 or (is_pdf and box > 0)) and width > 0 and height > 0:
+        scale = min(box / longest, PDF_ENLARGE if is_pdf else 1.0)
         reader.setScaledSize(QSize(max(1, round(width * scale)),
                                    max(1, round(height * scale))))
     reader.setAutoTransform(True)
     image = reader.read()
     if image.isNull():
         return None
+    if is_pdf:
+        image = _on_paper(image)
     # An SVG has no natural size worth reporting -- Qt answers with whatever
     # the document happens to declare, which may be tiny -- so the drawn size
     # stands in for both and nothing claims the picture was scaled.
@@ -627,6 +643,25 @@ def _bytes(path: str, size: int, box: int, deadline: float,
 
 
 # ------------------------------------------------------------------- internals
+
+
+def _on_paper(image: Any) -> Any:
+    """A PDF page on white.
+
+    Qt draws only the ink and leaves the page itself transparent, so a page
+    took the colour of whatever was behind it: grey on the light theme, and
+    black print on near-black on the dark ones. A page is white wherever it is
+    shown, so this is part of decoding it and not a question about the theme.
+    """
+    from PySide6.QtCore import Qt                                # noqa: PLC0415
+    from PySide6.QtGui import QImage, QPainter                    # noqa: PLC0415
+
+    page = QImage(image.size(), QImage.Format_RGB32)
+    page.fill(Qt.white)
+    painter = QPainter(page)
+    painter.drawImage(0, 0, image)
+    painter.end()
+    return page
 
 
 def _png(image: Any, buffer_class: Any, array_class: Any) -> bytes | None:

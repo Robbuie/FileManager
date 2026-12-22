@@ -21,9 +21,12 @@ whether to show snap layouts, which is why the maximise button's clicks are
 handled here rather than by Qt: a region Windows has been told is a caption
 button never delivers ordinary mouse events to the client.
 
-`WM_NCCALCSIZE` has one trap: a maximised window is positioned with its frame
-hanging off the edges of the screen, so a client area that is the whole window
-loses a few pixels on every side. The frame thickness is put back when zoomed.
+`WM_NCCALCSIZE` has one trap: Windows can position a maximised window with its
+frame hanging off the edges of the screen, so a client area that is the whole
+window loses a few pixels on every side. What hangs off, and only that, is
+taken back when zoomed. Qt places a maximised frameless window exactly on the
+work area, where nothing hangs off -- and on glass a client area smaller than
+the window is not a cosmetic matter, see `client_insets`.
 
 Nothing in here touches a filesystem. The one read that is not a window call is
 the personalisation value for transparency, which is a registry value in the
@@ -117,6 +120,35 @@ def region(x: float, y: float, width: float, height: float, *,
     if over_caption:
         return HTCAPTION
     return HTCLIENT
+
+
+def client_insets(rect: tuple[int, int, int, int],
+                  work: tuple[int, int, int, int],
+                  frame: tuple[int, int], *,
+                  glass: bool) -> tuple[int, int, int, int]:
+    """How much smaller than a maximised window its client area has to be.
+
+    `rect` and `work` are (left, top, right, bottom) of the window and of its
+    monitor's work area, `frame` the thickness (x, y) of the resizing frame.
+    The answer is what hangs off the work area on each side, never more than
+    the frame.
+
+    On glass it is always nothing. Qt draws a see-through window by handing
+    Windows a picture the size of the client area and naming the size of the
+    whole window. When the window is the larger of the two the picture is
+    refused ("UpdateLayeredWindowIndirect failed ... Invalid parameter") and
+    what is left on screen is the bare material -- which is what the flat
+    dark window reported on 0.66.0 looks like. Until 0.66.3 the whole frame
+    was taken off whenever the window was maximised. The refusal was seen
+    with Qt 6.11 under Wine, not on Windows itself. Nothing is lost by
+    leaving the area alone: Qt moves a maximised frameless window onto the
+    work area itself.
+    """
+    if glass:
+        return 0, 0, 0, 0
+    x, y = frame
+    return (min(max(work[0] - rect[0], 0), x), min(max(work[1] - rect[1], 0), y),
+            min(max(rect[2] - work[2], 0), x), min(max(rect[3] - work[3], 0), y))
 
 
 def probe() -> Machine:
@@ -288,8 +320,22 @@ class NativeFrame:
             padded = user32.GetSystemMetricsForDpi(_SM_CXPADDEDBORDER, dpi)
             tx = user32.GetSystemMetricsForDpi(_SM_CXSIZEFRAME, dpi) + padded
             ty = user32.GetSystemMetricsForDpi(_SM_CYSIZEFRAME, dpi) + padded
-            rect.left += tx
-            rect.right -= tx
-            rect.top += ty
-            rect.bottom -= ty
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+            info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+            user32.MonitorFromRect.restype = wintypes.HMONITOR
+            monitor = user32.MonitorFromRect(ctypes.byref(rect), 2)  # nearest
+            if user32.GetMonitorInfoW(wintypes.HMONITOR(monitor), ctypes.byref(info)):
+                work = info.rcWork
+                left, top, right, bottom = client_insets(
+                    (rect.left, rect.top, rect.right, rect.bottom),
+                    (work.left, work.top, work.right, work.bottom),
+                    (tx, ty), glass=self._glass)
+                rect.left += left
+                rect.top += top
+                rect.right -= right
+                rect.bottom -= bottom
         return True, 0

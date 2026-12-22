@@ -83,7 +83,8 @@ class Previews(QObject):
         self._config = config
         self._request_id: int | None = None
         self._path: str | None = None
-        #: (normalised path, mtime, size, box) -> Preview, oldest first.
+        #: (normalised path, mtime, size, box, text budget, page) -> Preview,
+        #: oldest first.
         self._cache: "OrderedDict[tuple, Preview]" = OrderedDict()
         #: What the debounce timer will ask for when it fires.
         self._queued: tuple | None = None
@@ -107,7 +108,8 @@ class Previews(QObject):
 
     def ask(self, path: str, *, box: int = PREVIEW_BOX,
             text_bytes: int = PREVIEW_TEXT_BYTES,
-            mtime: float = 0.0, size: int = 0, delay_ms: int = SETTLE_MS) -> None:
+            mtime: float = 0.0, size: int = 0, delay_ms: int = SETTLE_MS,
+            page: int = 0) -> None:
         """Show this file. Replaces whatever was being asked about before.
 
         `mtime` and `size` come from the row the caller is standing on rather
@@ -123,14 +125,17 @@ class Previews(QObject):
         `delay_ms=0` is what the viewer uses. There is no cursor sweeping past
         rows there -- somebody pressed a key on one file -- so the debounce
         would only be a delay.
+
+        `page` is which page or frame, from zero. Only the viewer turns pages.
         """
         if not path:
             return
         # 0.52: the text budget is part of the key. The preview pane reads 16 KB
         # of a text file and quick view a quarter of a megabyte, and the pane's
         # short answer must not be what quick view is handed from the cache.
+        # 0.66.2: and so is the page, or page two is answered with page one.
         key = (paths.normalize(path).lower(), float(mtime), int(size), int(box),
-               int(text_bytes))
+               int(text_bytes), int(page))
         known = self._cache.get(key)
         if known is not None:
             self.cancel()
@@ -138,7 +143,7 @@ class Previews(QObject):
             self.ready.emit(path, known)
             return
         self.cancel()
-        self._queued = (path, key, int(box), int(text_bytes))
+        self._queued = (path, key, int(box), int(text_bytes), int(page))
         if delay_ms > 0:
             self._timer.start(delay_ms)
         else:
@@ -198,13 +203,13 @@ class Previews(QObject):
         queued, self._queued = self._queued, None
         if queued is None:
             return
-        path, key, box, text_bytes = queued
+        path, key, box, text_bytes, page = queued
         self._path = path
         self._request_id = self._bridge.submit(
             Op.PREVIEW, path,
             timeout=float(self._config.get("timeout.preview")),
             on_reply=self._replier(path, key),
-            args={"box": box, "text_bytes": text_bytes,
+            args={"box": box, "text_bytes": text_bytes, "page": page,
                   "shell": bool(self._config.get("preview.shell")),
                   "logix": bool(self._config.get("preview.logix")),
                   "details": bool(self._config.get("preview.photo_details"))},

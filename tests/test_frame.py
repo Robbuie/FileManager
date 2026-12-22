@@ -103,6 +103,30 @@ def test_the_rest_of_the_window_is_client():
     assert _region(500, 300) == winframe.HTCLIENT
 
 
+# ------------------------------------------------------------------- maximised
+
+WORK = (0, 0, 1920, 1032)
+OVERHUNG = (-8, -8, 1928, 1040)
+
+
+def test_a_maximised_glass_window_is_all_client_or_windows_refuses_its_picture():
+    for rect in (WORK, OVERHUNG):
+        assert winframe.client_insets(rect, WORK, (8, 8), glass=True) == (0, 0, 0, 0)
+
+
+def test_a_maximised_window_already_on_the_work_area_loses_nothing():
+    assert winframe.client_insets(WORK, WORK, (8, 8), glass=False) == (0, 0, 0, 0)
+
+
+def test_what_hangs_off_the_screen_is_taken_back_and_never_more_than_the_frame():
+    assert winframe.client_insets(OVERHUNG, WORK, (8, 8), glass=False) == (8, 8, 8, 8)
+    # A second monitor to the left, with the taskbar along its top.
+    assert winframe.client_insets((-1928, 40, 8, 1088), (-1920, 48, 0, 1080),
+                                  (8, 8), glass=False) == (8, 8, 8, 8)
+    assert winframe.client_insets((-500, 0, 1920, 1032), WORK, (8, 8),
+                                  glass=False) == (8, 0, 0, 0)
+
+
 # -------------------------------------------------------------------- window
 
 def _window(tmp_path, frame=None):

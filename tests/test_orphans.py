@@ -74,3 +74,41 @@ def test_a_worker_whose_parent_died_ends_too() -> None:
     while _alive(worker) and time.monotonic() < deadline:
         time.sleep(0.1)
     assert not _alive(worker)
+
+
+# 0.66.1: the copy queue's process follows its parent too. It was the one
+# child left out, so End task on the window left it running.
+
+
+def _ops_grandchild(pids) -> None:
+    import multiprocessing as mp
+
+    from app.io import ops
+
+    pids.put(os.getpid())
+    ctx = mp.get_context("spawn")
+    ops.run(ctx.Queue(), ctx.Queue())    # blocks on an inbox nobody writes to
+
+
+def _ops_middle(pids) -> None:
+    ctx = multiprocessing.get_context("spawn")
+    ctx.Process(target=_ops_grandchild, args=(pids,), daemon=False).start()
+    time.sleep(1.0)
+    os._exit(1)
+
+
+def test_the_copy_queue_whose_parent_died_ends_too() -> None:
+    if os.name == "nt":  # os.kill(pid, 0) terminates on Windows
+        import pytest
+
+        pytest.skip("checked with a POSIX liveness probe")
+    ctx = multiprocessing.get_context("spawn")
+    pids = ctx.Queue()
+    middle = ctx.Process(target=_ops_middle, args=(pids,))
+    middle.start()
+    queue_pid = pids.get(timeout=60)
+    middle.join(timeout=60)
+    deadline = time.monotonic() + 20
+    while _alive(queue_pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _alive(queue_pid)
